@@ -9,8 +9,10 @@ landed 后：close 卡片 → 读 results/<task>.json 汇总 → 结论沉淀 li
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -19,9 +21,20 @@ from . import log as log_mod
 
 LIGHTMEM_DEFAULT = "http://192.168.0.88:18443"
 
+# lightmem 真机 Memory schema 所需环境变量（T-0967：缺失明确报错，不静默用空值）
+LIGHTMEM_TENANT_ENV = "BEACON_LIGHTMEM_TENANT"
+LIGHTMEM_USER_ENV = "BEACON_LIGHTMEM_USER"
+LIGHTMEM_TOKEN_ENV = "BEACON_LIGHTMEM_TOKEN"
+
 
 class CloserError(ValueError):
-    """收口失败。"""
+    """收口失败（可带结构化 code / http_status）。"""
+
+    def __init__(self, message: str, *, code: str = "closer_error",
+                 http_status: int | None = None):
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
 
 
 # ---------------------------------------------------------------------------
@@ -65,23 +78,78 @@ def _default_poster(url: str, payload: dict, token: str = "",
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 
-def persist_memory(content: str, goal: dict, endpoint: str = LIGHTMEM_DEFAULT,
-                   token: str = "", poster=_default_poster) -> dict:
-    """结论沉淀 lightmem：visibility=tenant，permission.owner=目标 owner。
+def _http_status(exc: BaseException) -> int | None:
+    """从异常里尽量提取 HTTP 状态码（urllib HTTPError.code / 通用属性）。"""
+    for attr in ("code", "status", "status_code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+    return None
 
-    失败抛 CloserError（沉淀是收口硬步骤，不静默吞）。
+
+def persist_memory(content: str, goal: dict, endpoint: str = LIGHTMEM_DEFAULT,
+                   token: str = "", poster=_default_poster,
+                   env: dict | None = None,
+                   tenant_id: str | None = None,
+                   user_id: str | None = None) -> dict:
+    """结论沉淀 lightmem（真机 schema）：fact / tenant_id / user_id / memory_id。
+
+    tenant_id / user_id / token 走环境变量 BEACON_LIGHTMEM_TENANT /
+    BEACON_LIGHTMEM_USER / BEACON_LIGHTMEM_TOKEN（参数可显式覆盖）；
+    任一缺失明确抛 CloserError(code="missing_env")，不静默用空值。
+
+    响应统一归一化写入 ``memory_id`` 字段（主读 memory_id，兼容旧 id）。
+    422 显式抛 CloserError(code="http_422", http_status=422)。
     """
+    env = os.environ if env is None else env
+    tenant = str(tenant_id or env.get(LIGHTMEM_TENANT_ENV) or "").strip()
+    user = str(user_id or env.get(LIGHTMEM_USER_ENV) or "").strip()
+    tok = str(token or env.get(LIGHTMEM_TOKEN_ENV) or "").strip()
+    missing = [name for name, value in (
+        (LIGHTMEM_TENANT_ENV, tenant),
+        (LIGHTMEM_USER_ENV, user),
+        (LIGHTMEM_TOKEN_ENV, tok),
+    ) if not value]
+    if missing:
+        raise CloserError(
+            f"lightmem 缺少必需环境变量：{', '.join(missing)}（不静默用空值）",
+            code="missing_env")
+
+    owner = str(goal.get("owner", "") or "").strip() or user
     payload = {
-        "content": content,
+        "tenant_id": tenant,
+        "user_id": user,
+        "memory_kind": "fact",
+        "fact": content,
         "visibility": "tenant",
-        "permission": {"owner": str(goal.get("owner", "")) or "skywalk"},
+        "permission": {"owner": owner},
         "tags": ["beacon", str(goal.get("id", ""))],
     }
     try:
-        return poster(f"{endpoint.rstrip('/')}/memories", payload,
-                       token=token)
+        resp = poster(f"{endpoint.rstrip('/')}/memories", payload,
+                      token=tok)
+    except urllib.error.HTTPError as exc:
+        body = exc.read() if hasattr(exc, "read") else b""
+        code = "http_422" if exc.code == 422 else "http_error"
+        raise CloserError(
+            f"lightmem 沉淀失败：HTTP {exc.code} {body[:200]!r}",
+            code=code, http_status=exc.code) from exc
     except Exception as exc:  # noqa: BLE001
-        raise CloserError(f"lightmem 沉淀失败：{exc}") from exc
+        status = _http_status(exc)
+        if status == 422:
+            raise CloserError(
+                f"lightmem schema 被拒（HTTP 422）：{exc}",
+                code="http_422", http_status=422) from exc
+        raise CloserError(f"lightmem 沉淀失败：{exc}",
+                          code="poster_error") from exc
+
+    if not isinstance(resp, dict):
+        raise CloserError(f"lightmem 响应结构异常：{resp!r:.200}",
+                          code="bad_response")
+    memory_id = str(resp.get("memory_id") or resp.get("id") or "")
+    out = dict(resp)
+    out["memory_id"] = memory_id
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -114,7 +182,8 @@ def collect_close(results_dir: str | Path, goals_dir: str | Path,
                    hive_dir: str | Path = "", cards: list[str] | None = None,
                    endpoint: str = LIGHTMEM_DEFAULT, token: str = "",
                    poster=_default_poster, runner=_default_runner,
-                   log_file: str | Path = "beacon.log") -> list[dict]:
+                   log_file: str | Path = "beacon.log",
+                   env: dict | None = None) -> list[dict]:
     """收口一批 landed 卡：close → 读结果 → lightmem 沉淀 → 更新目标状态。
 
     cards 缺省 = results/ 全部 landed 卡。返回每卡收口结果。
@@ -139,7 +208,7 @@ def collect_close(results_dir: str | Path, goals_dir: str | Path,
         memory = persist_memory(
             f"[beacon 收口] {card_id}：{summary_text}",
             goal if goal else {"id": goal_id, "owner": ""},
-            endpoint=endpoint, token=token, poster=poster)
+            endpoint=endpoint, token=token, poster=poster, env=env)
         # 3) 更新目标状态
         if goal and goal_id:
             try:
@@ -147,12 +216,13 @@ def collect_close(results_dir: str | Path, goals_dir: str | Path,
                                         "done")
             except goals_mod.GoalError:
                 pass  # 目标已收口/状态流转问题不阻塞收口清单
+        memory_id = str((memory or {}).get("memory_id")
+                        or (memory or {}).get("id") or "")
         log_mod.audit(log_file, "closer.close", card_id=card_id,
-                      goal_id=goal_id,
-                      memory_id=str((memory or {}).get("id", "")))
+                      goal_id=goal_id, memory_id=memory_id)
         closed.append({
             "card_id": card_id, "goal_id": goal_id,
-            "memory_id": str((memory or {}).get("id", "")),
+            "memory_id": memory_id,
             "closed": True,
         })
     return closed
