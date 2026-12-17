@@ -182,3 +182,53 @@ powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Unr
 - 产物目录约定见 `reports/README.md`：`preflight.json`、`daily.md`、`cards.json`、
   `lightmem_records.json`、`evidence/service_requests.jsonl`、`verify.json` 等。
 - 真跑前先完成第 1 节预检 5/5；真跑后必须 rc=0 才算通过，缺口如实记录，不 mark done。
+## 6. 无人值守验证（定时器真触发，T-1019）
+
+「你不在的时候公司是否还在运转」不能只靠手工夜跑证明。本节验证：**清空会话
+环境变量后，由计划任务拉起的新进程仍能靠值守凭据自己跑完一夜**。
+
+### 6.1 步骤（Windows 值守机）
+
+```powershell
+# 1) 证明会话里确实没有 BEACON_*（应输出空/报错，代表新进程将拿不到任何手工注入）
+Get-ChildItem Env: | Where-Object Name -like 'BEACON_*'
+Remove-Item Env:BEACON_* -ErrorAction SilentlyContinue
+
+# 2) 由计划任务真触发（不是手工 sh run_night.sh）
+$t0 = Get-Date
+Start-ScheduledTask -TaskName BeaconNightly
+do { Start-Sleep 30; $info = Get-ScheduledTaskInfo -TaskName BeaconNightly }
+while ($info.LastTaskResult -eq 267009)   # 0x41301 = 正在运行
+$t0; $info | Format-List LastRunTime,LastTaskResult,NextRunTime
+
+# 3) 核对产物与验收
+$d = Get-Date -Format 'yyyy-MM-dd'
+Get-ChildItem "reports\night-$d*"          # preflight.json / run_night.json / daily.md / verify_nogateway.json
+python scripts\verify_nogateway.py "reports\night-$d" --json
+echo $LASTEXITCODE                          # 必须 0
+Get-Content "reports\night-$d\daily.md" -TotalCount 8
+Get-Content "reports\night-$d\credentials.json"   # 脱敏：来源应是 credential_manager
+```
+
+判定：`verify_nogateway.py` rc=0 + `daily.md` 含「昨夜灯台值守：领 X 卡、
+完 Y 张、失败 Z 张」+ `credentials.json` 来源为 `credential_manager`
+（不是 `env`）——三者同时成立才算「无人值守真触发通过」。
+
+### 6.2 失败处置（如实记录，不 mark done）
+
+| 现象 | 首查 | 处置 |
+|---|---|---|
+| preflight `token=缺失` | `install_credentials.ps1 -Action Status` | 凭据未装/被吊销：重装后重触发 |
+| 预检服务不可达 | `preflight.json` 的 `probes[].target` | 服务侧问题，修好再触发 |
+| 夜跑 rc≠0 | `run_night.log` / `beacon.log` | 按日志定位；开新卡修，不降低验收口径 |
+| 告警没发出 | `alerts.jsonl` / `BEACON_ALERT_WEBHOOK` | 检查告警通道配置 |
+
+### 6.3 验证记录
+
+| 日期 | 触发方式 | 清空 env 证明 | 产物 | verify_nogateway | 结论 |
+|---|---|---|---|---|---|
+| 2026-12-17 | **未执行**：本会话为 Linux 开发机（fb98），无 Windows 计划任务/Credential Manager | — | — | — | 待 Windows 值守机按 6.1 执行后回填 |
+
+自动化覆盖（不替代真触发）：`tests/test_scheduled_run.py` 用合成 fixture 覆盖
+「空会话 env → 持久化凭据 → preflight 5/5 → 夜跑达标 → 产物布局 → 预检失败真发告警」。
+真触发证据必须来自 Windows 任务计划程序，禁止用 mock 冒充。

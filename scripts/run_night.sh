@@ -85,6 +85,12 @@ if [ "$PREFLIGHT_RC" -ne 0 ]; then
   if [ -s "$REPORT_DIR/preflight.err" ]; then
     cat "$REPORT_DIR/preflight.err" >&2
   fi
+  # T-1019：无人值守时没人看 stderr，预检失败必须走告警通道留痕。
+  "$PY" -m beacon.alert --level error \
+    --title 'beacon preflight 未通过，夜跑未启动' \
+    --message "preflight rc=$PREFLIGHT_RC；详见 $PREFLIGHT_JSON" \
+    --alerts-path "$DATA_ROOT/alerts.jsonl" \
+    --log-file "$DATA_ROOT/beacon.log" > /dev/null 2>&1 || true
   exit "$PREFLIGHT_RC"
 fi
 echo "[run_night] preflight 通过"
