@@ -27,6 +27,11 @@
 > 说明：前 10 张卡是「积木级完成」（231 单测全绿、代码落 main），但 P0 唯一硬门禁
 > 「跑一夜 ≥5 张卡零人工干预」此前只在 mock（FakeHarness/FakeHive/FakePoster）里过。
 > V-1/V-2 把这条验收从 mock 变成真 hive / 真 lightmem / 真 lightharness 上的证据。
+>
+> **V3 去网关化（T-0966~T-0970）**：V-2 真夜跑是靠 60282/18444 两个临时兼容网关
+> 翻译协议才过的。W-1~W-4 把 6 个接线缺口焊死（harness 鉴权头/session_id/model/URL、
+> lightmem schema、dispatcher --paths、主循环接熔断），W-5 关掉所有网关再跑一次，
+> 证明灯台代码自身能直连真服务。这是当前阶段重心。
 
 ## 二、实施阶段（会话数口径）
 
