@@ -232,3 +232,53 @@ Get-Content "reports\night-$d\credentials.json"   # 脱敏：来源应是 creden
 自动化覆盖（不替代真触发）：`tests/test_scheduled_run.py` 用合成 fixture 覆盖
 「空会话 env → 持久化凭据 → preflight 5/5 → 夜跑达标 → 产物布局 → 预检失败真发告警」。
 真触发证据必须来自 Windows 任务计划程序，禁止用 mock 冒充。
+
+## 7. 连续值守稳定性与误拆率（T-1021）
+
+一夜成功可能是偶然。`scripts/verify_streak.py` 汇总最近 N 夜（默认 3）产物，
+给出三个可核验的结论：
+
+```bash
+python scripts/verify_streak.py reports --nights 3 --json
+# rc=0 通过；1 未通过；2 目录不存在/没有夜跑产物
+```
+
+### 7.1 达标夜数
+
+每夜必须同时满足（缺一不算达标）：
+
+- `verify_nogateway.json` 的 `ok=true`（P0 硬门禁 + 零网关）；
+- `zero_human.ok=true`（除分解人审外零人工）；
+- `gateway_used` 为空（`run_night.json` / `verify_nogateway.json`）。
+
+`streak` 从最新一夜往前数连续达标数；要求 `streak >= --nights`。
+
+### 7.2 自动分解误拆率（口径固定，不许事后调阈值）
+
+```
+misdecompose_rate = healed / (auto_published + escalated + healed)
+```
+
+- `healed`：自动通道里的坏草稿被自愈回退人审（依赖环 `dependency_cycle`、
+  `verify_empty`、`granularity` 粒度过大）；
+- `escalated`：低置信度升级人审；`auto_published`：低风险直发；
+- 阈值默认 **5%**，判定为**严格小于**（`rate < 0.05`）；改阈值必须改卡面
+  并留审计，不允许在验收时临时放宽。
+
+### 7.3 幂等性（重复跑同一夜不重复发卡/沉淀）
+
+- `lightmem_records.json` 的 `memory_id` 必须唯一（同夜内 + 同日重跑目录之间）；
+- `orchestrator_state.json` 的 `published` 里一个 `card_id` 不能对应两个
+  `draft_id`；同日重跑目录之间 `card_id` 集合不得相交。
+
+任一命中即 `idempotency.ok=false`，整卡验收不通过。
+
+### 7.4 验证记录
+
+| 日期 | 夜数 | streak | 误拆率 | 幂等 | 结论 |
+|---|---|---|---|---|---|
+| 2026-12-17 | 0 | — | — | — | **未执行真 3 夜**：本会话为 Linux 开发机，无 lightharness/Windows 值守环境；合成 fixture 已覆盖口径（tests/test_streak.py 10 例） |
+
+真 3 夜必须在 Windows 值守机按第 6 章连续触发（或复用 3 个不同日期的
+`reports/night-*` 真产物），`verify_streak.py` rc=0 后回填上表；mock/合成夜跑
+不得计入连续达标。
