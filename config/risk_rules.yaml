@@ -1,4 +1,4 @@
-# 灯台 Beacon · 审批分级表（配置不是代码，T-0945 落地）
+# 灯台 Beacon · 审批分级表（配置不是代码，T-0945 落地，T-0952 升级为可演进配置）
 #
 # 低风险 = 文档 / 测试 / 薄封装替换 / verify 可自动判定 → auto_publish
 # 高风险 = 编译器核心 / main 分支改动 / 删数据 / 外发动作 → need_approval
@@ -22,9 +22,21 @@ low_risk_patterns:
   - 薄封装
   - 示例
 
-# 低风险自动发布；其余一律人审（P0 保守口径，P3 放开见 T-0952）
+# 低风险自动发布；其余一律人审（P3 放开：低风险且置信度达标的直发）
 auto_publish_when: low
 
 # 草稿硬校验：verify 必须非空；depends_on 必须无环
 verify_must_be_nonempty: true
 topology_must_be_acyclic: true
+
+# ---- P3（T-0952）：置信度门槛 + 误拆自愈阈值（可随样本演进调参）----
+#
+# 规则命中置信度：草稿 frontmatter 自带 confidence 优先，否则按风险档取默认
+low_risk_confidence: 0.9
+high_risk_confidence: 0.95
+# 自动发布门槛：低风险草稿 confidence >= 阈值才直发（跳过人审），否则回退人审
+confidence_threshold: 0.8
+# 误拆硬阈值（任一超限即判「粒度过大」，回退人审队列并告警）
+max_paths_per_draft: 12
+max_body_chars: 6000
+max_verify_commands: 3
