@@ -1,0 +1,66 @@
+# 灯台 Beacon · 开发计划
+
+> 依据：`OPC-Autopilot编排器方案.html`（评审稿 2026-12-16）
+> 项目：灯台 / Beacon，代码仓：`beacon`（`http://192.168.1.5:3000/skywalk/beacon`）
+> 编排层定位：不写代码、不干活，只做五件事——收目标、拆任务、派卡片、看进度、收结果。
+> 灯台与 lightharness 的关系是「灯台与灯」，而非「两盏灯」。
+
+## 一、hive 任务卡一览
+
+项目组 `beacon`，系列 `beacon-p0/p1/p2/p3`，卡号 T-0944 ~ T-0953。
+
+| 卡号 | 阶段 | 内容 | 依赖 |
+|---|---|---|---|
+| T-0944 | P0-1 | 目标队列 goals/ + beacon CLI + 配置/日志骨架 | — |
+| T-0945 | P0-2 | 分解器（人审版）：目标拆草稿 + 风险分级审批队列 | T-0944 |
+| T-0946 | P0-3 | 派活器 + 看门狗：drafts 发布与四类异常值守 | T-0944 |
+| T-0947 | P0-4 | 收口器 + 晨间日报 + 无人值守最小闭环验收 | T-0945 T-0946 |
+| T-0948 | P1-1 | 账本：跨会话 token/成本/吞吐记账与卡片成本归属 | T-0944 |
+| T-0949 | P1-2 | 晨报成本列 + agent ROI 周报 | T-0947 T-0948 |
+| T-0950 | P2-1 | lightmem 异地备份：定时快照 + zfs send 容灾 | T-0944 |
+| T-0951 | P2-2 | 恢复演练：只读派生恢复 + 备份 runbook | T-0950 |
+| T-0952 | P3-1 | 自动分解放开：低风险直发 + 分级表 + 误拆自愈 | T-0947 |
+| T-0953 | P3-2 | 熔断 + hiveteam 看板直连 | T-0947 T-0949 |
+
+## 二、实施阶段（会话数口径）
+
+| 阶段 | 会话数 | 内容 | 验收 |
+|---|---|---|---|
+| P0 最小闭环 | 4 | 目标队列 + 分解器（人审版）+ 派活器 + 看门狗 + 收口器 + 晨间日报（单通道） | 夜间跑批 ≥5 张卡零人工干预（分解除外） |
+| P1 账本 | 2 | 跨会话 token/成本/吞吐记账，晨报带成本列 | 每张卡有成本归属；周报可算 agent ROI |
+| P2 备份 | 2 | lightmem 异地备份（记忆是命根子） | 备份演练通过，恢复演练通过 |
+| P3 打磨 | 2 | 自动分解放开 + 审批分级表 + 熔断 + hiveteam 看板直连 | 自动分解误拆率 <5% 且误拆可自愈 |
+
+关键路径 8–10 个会话。P1/P2 有独立价值可插空并行（记账与备份互不依赖）。
+
+## 三、核心模块（六件）
+
+1. **目标队列 goals/**——一个目标一个 Markdown 文件（frontmatter: id/title/priority/deadline/auto_decompose），入口 `beacon add` / cron / webhook。
+2. **分解器**——一次 lightharness 会话：读目标 + 仓状态（git log / open 卡 / lightmem 检索）→ drafts/ 草稿（带 verify 与 depends_on）→ 低风险自动、高风险审批。
+3. **派活器**——按 agents.csv 的 repos 匹配 + priority/depends_on 拓扑排序 → `hive task new` + `assign`；公共池负载均衡。
+4. **看门狗**——轮询 `hive status --json`：超时（gc + 重排）/ 阻塞（shelved 告警等人）/ 失败（带原因重排）/ 沉默（心跳缺失回收）；心跳 + lease 双判据。
+5. **收口器**——landed → close → 读 results → lightmem 沉淀（visibility=tenant, permission.owner=目标 owner）→ 更新目标状态。
+6. **汇报器**——实时走 hiveteam 看板 SSE（/api/stream），阶段结果走晨间日报（「昨夜灯台值守：领 X 卡、完 Y 张、失败 Z 张」）。
+
+## 四、接口契约（不发明新协议）
+
+- hive：`task new` / `assign` / `status --json` / `close` / `gc`；认领 = push claim 分支，结果 = res 分支 + results/<task>.json
+- 任务卡：YAML frontmatter + Markdown 正文
+- lightmem：REST（recall/search/save），写必带 visibility + permission.owner
+- lightharness：`POST /api/sessions` + `POST /v1/chat/completions`，token 走环境变量
+- hiveteam：只读看板 SSE + {lv} 频道审批回写（D10/D11）
+
+## 五、安全与治理
+
+- 审批分级表是配置不是代码（config/risk_rules.yaml）：低风险自动发布，高风险（编译器核心 / main 改动 / 删数据 / 外发）必须人审
+- 权限边界：灯台只写 goals/、drafts/、hive 卡与结果，不碰 agent worktree 与租约
+- 密钥不进仓：webhook / 日报凭据走环境变量
+- 可审计：每次自动动作落 beacon.log + 决策点记录
+- 熔断：连续 N 次失败或告警超阈值 → 停自动模式转人工 + 现场快照
+
+## 六、待拍板决策点
+
+- D1 分解器自主度：P0 人审草稿、P3 放开（推荐）
+- D2 高风险审批通道：控制台（最简）/ hiveteam Buzz 频道反向审批
+- D3 日报通道：Buzz 频道 / webhook（飞书企微）/ 邮件
+- D4 熔断阈值：连续 3 次失败 / 5 次 / 告警 10 条
