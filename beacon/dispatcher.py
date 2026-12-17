@@ -45,28 +45,35 @@ class DispatchError(ValueError):
 # agents.csv（能力表：派活匹配用）
 # ---------------------------------------------------------------------------
 
-def load_agents(path: str | Path) -> list[dict]:
-    """解析 agents.csv：name,host,mode,repos（repos 分号分隔）。
+def _split_list(value) -> list[str]:
+    """分号/逗号分隔列表字段 → list（如 abilities / capabilities / repos）。"""
+    return [item.strip() for item in
+            str(value or "").replace(";", ",").split(",") if item.strip()]
 
-    缺文件返回空表（全部进公共池）。
+
+def load_agents(path: str | Path) -> list[dict]:
+    """解析 agents.csv：name,host,abilities,capabilities,repos,mode。
+
+    文件头可含 ``#`` 注释行（快照说明）；缺文件返回空表（全部进公共池）。
     """
     path = Path(path)
     if not path.exists():
         return []
     agents = []
     with path.open(encoding="utf-8-sig", newline="") as fh:
-        for row in csv.DictReader(fh):
-            if not row.get("name"):
-                continue
-            repos = [r.strip() for r in
-                     str(row.get("repos", "")).replace(";", ",").split(",")
-                     if r.strip()]
-            agents.append({
-                "name": row["name"].strip(),
-                "host": str(row.get("host", "")).strip(),
-                "mode": str(row.get("mode", "manual")).strip(),
-                "repos": repos,
-            })
+        lines = [line for line in fh
+                 if line.strip() and not line.lstrip().startswith("#")]
+    for row in csv.DictReader(lines):
+        if not row.get("name"):
+            continue
+        agents.append({
+            "name": row["name"].strip(),
+            "host": str(row.get("host", "")).strip(),
+            "mode": str(row.get("mode", "manual")).strip(),
+            "abilities": _split_list(row.get("abilities", "")),
+            "capabilities": _split_list(row.get("capabilities", "")),
+            "repos": _split_list(row.get("repos", "")),
+        })
     return agents
 
 
@@ -159,12 +166,26 @@ def publish_card(draft: dict, hive_dir: str | Path,
         "--title", str(draft["title"]),
         "--verify", str(draft["verify"]),
     ]
-    for dep in _as_list(draft.get("depends_on", [])):
-        cmd += ["--depends", dep]
-    for path in draft.get("paths", []):
-        cmd += ["--paths", path]
-    for need in draft.get("needs", []):
-        cmd += ["--needs", need]
+    # hive task new 的 --paths / --needs / --depends 都是 nargs="*"，
+    # 多次传同名参数只会保留最后一个（T-0968 修复）：必须合并一次传全。
+    depends = _as_list(draft.get("depends_on", []))
+    if depends:
+        cmd += ["--depends", *depends]
+    paths = _as_list(draft.get("paths", []))
+    if paths:
+        cmd += ["--paths", *paths]
+    needs = _as_list(draft.get("needs", []))
+    if needs:
+        cmd += ["--needs", *needs]
+    # 参数断言：合并后同名参数只出现一次且值完整
+    for flag, expected in (("--paths", paths), ("--needs", needs),
+                           ("--depends", depends)):
+        if not expected:
+            continue
+        assert cmd.count(flag) == 1, f"{flag} 应只出现一次：{cmd}"
+        idx = cmd.index(flag)
+        assert cmd[idx + 1: idx + 1 + len(expected)] == expected, (
+            f"{flag} 值不完整：{cmd}")
     body_path = _write_body(draft)
     cmd += ["--body-file", str(body_path)]
     try:

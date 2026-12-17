@@ -1,0 +1,7 @@
+# 灯台 Beacon 派活器 agent 能力表
+# 快照来源：hive/agents/*.json（teleagent-win / deepseek-win / fb98-dsh，2026-12-17）
+# 注意：这是快照，需随 hive agent 登记变更同步更新；不含任何 token
+name,host,mode,abilities,capabilities,repos
+teleagent-win,win10,manual,code; docs; verify; python; pytest,windows; gui; powershell; python,beacon; light; lightharness; lightmem; lightplugin; lightprism; hive
+deepseek-win,win10,manual,code; docs; verify,windows; gui; linux,beacon; light; lightharness; lightmem; lightplugin; lightprism; hive
+fb98-dsh,fb98,manual,code; docs; verify; python; pytest,freebsd; python; pytest,beacon; light; lightharness; lighthive; lightplugin; lightprism; dsh-freebsd; hiveteam; hive

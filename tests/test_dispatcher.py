@@ -176,3 +176,71 @@ def test_dispatch_end_to_end(tmp_path, agents_csv):
     assert [r["id"] for r in results] == ["T-0944", "T-0945"]
     assert all(r["status"] == "published" for r in results)
     assert results[0]["agent"] == "teleagent-win"  # repo=beacon 匹配上
+
+
+# -- T-0968：多 paths 一次传全（反证：改回循环多传必须红） --------------------
+
+def _flag_occurrences(cmd: list, flag: str) -> int:
+    return sum(1 for token in cmd if token == flag)
+
+
+def _flag_values(cmd: list, flag: str) -> list:
+    if flag not in cmd:
+        return []
+    idx = cmd.index(flag)
+    values = []
+    for token in cmd[idx + 1:]:
+        if str(token).startswith("--"):
+            break
+        values.append(token)
+    return values
+
+
+def test_publish_card_merges_all_paths_into_single_flag(tmp_path):
+    draft = _draft_full()
+    draft["paths"] = ["beacon/a.py", "beacon/b.py", "tests/test_a.py"]
+    draft["needs"] = ["code", "python", "pytest"]
+    draft["depends_on"] = ["T-0900", "T-0901"]
+    runner = _FakeRunner(["已创建 T-0968"])
+    disp.publish_card(draft, hive_dir=tmp_path, agent=None, runner=runner)
+    cmd = runner.calls[0]
+    assert _flag_occurrences(cmd, "--paths") == 1
+    assert _flag_values(cmd, "--paths") == draft["paths"]
+    assert _flag_occurrences(cmd, "--needs") == 1
+    assert _flag_values(cmd, "--needs") == draft["needs"]
+    assert _flag_occurrences(cmd, "--depends") == 1
+    assert _flag_values(cmd, "--depends") == draft["depends_on"]
+
+
+def test_old_multi_flag_loop_would_fail_single_flag_assertion(tmp_path):
+    """反证：旧实现 for p in paths: cmd += ["--paths", p] 会重复 --paths。"""
+    draft = _draft_full()
+    draft["paths"] = ["beacon/a.py", "beacon/b.py"]
+    broken: list[str] = []
+    for path in draft["paths"]:
+        broken += ["--paths", path]
+    # 旧 cmd 违反新断言（出现 2 次），修复后必须只出现 1 次且值完整
+    assert _flag_occurrences(broken, "--paths") == 2
+    runner = _FakeRunner(["已创建 T-0968"])
+    disp.publish_card(draft, hive_dir=tmp_path, agent=None, runner=runner)
+    cmd = runner.calls[0]
+    assert _flag_occurrences(cmd, "--paths") == 1
+    assert _flag_values(cmd, "--paths") == ["beacon/a.py", "beacon/b.py"]
+
+
+# -- T-0968：config/agents.csv 落位 + 加载/repos 匹配 -------------------------
+
+def test_repo_agents_csv_loads_and_matches_beacon_agents():
+    csv_path = Path(__file__).resolve().parent.parent / "config" / "agents.csv"
+    assert csv_path.exists()
+    agents = disp.load_agents(csv_path)
+    by_name = {a["name"]: a for a in agents}
+    for name in ("teleagent-win", "deepseek-win", "fb98-dsh"):
+        assert name in by_name
+        assert "beacon" in by_name[name]["repos"]
+        assert by_name[name]["abilities"]
+        assert by_name[name]["capabilities"]
+    for name in ("teleagent-win", "deepseek-win", "fb98-dsh"):
+        assert disp.match_agent({"repo": "beacon"}, agents) == "teleagent-win"
+    # 匹配逻辑本身对任一 agent 的 repos 生效
+    assert disp.match_agent({"repo": "beacon"}, [by_name["fb98-dsh"]]) == "fb98-dsh"
