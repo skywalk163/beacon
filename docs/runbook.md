@@ -1,0 +1,141 @@
+# 灯台 Beacon 运维 Runbook
+
+> 面向值守人的操作手册：凭据装载 → 预检 5/5 → 审批 → 夜跑 → 告警 → 晨报。
+> 约定：所有 token/密钥只走环境变量，不进仓、不进日志、不进计划任务 XML。
+
+## 1. 凭据配置与预检 5/5
+
+### 1.1 凭据来源
+
+| 环境变量 | 用途 | 凭据源（按优先级） |
+|---|---|---|
+| `BEACON_LIGHTMEM_TOKEN` | lightmem 写入记忆（`Authorization: Bearer`） | 已有环境变量 → DSH lightmem MCP 配置（默认 `%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml`，`id: mcp-lightmem` 段里的 `Bearer` token） |
+| `BEACON_HARNESS_TOKEN` | lightharness 会话（`X-Auth-Token`） | 已有环境变量 → harness `.env` 的 `HARNESS_TOKEN`/`HARNESS_WEB_TOKEN` → 运行中 lightharness 进程环境（`-AutoDetectHarnessPid`） |
+| `BEACON_LIGHTMEM_TENANT` / `BEACON_LIGHTMEM_USER` | 收口写记忆的 tenant/user 作用域 | 显式参数或已有环境变量 |
+| `BEACON_HARNESS_URL` / `BEACON_HARNESS_MODEL` | lightharness 地址与模型 | 已有环境变量或 `config/beacon.yaml` |
+
+### 1.2 装载凭据（不落盘、不回显 token）
+
+PowerShell（推荐，stdout 是赋值语句，stderr 是长度与来源状态）：
+
+```powershell
+cd G:\dswork\duan-light-merge\beacon
+$assign = & .\scripts\setup_env.ps1 -AutoDetectHarnessPid `
+          -LightmemTenant beacon -LightmemUser skywalk 2>$null
+Invoke-Expression ($assign -join "`n")
+```
+
+Bash（WSL/Linux 侧读取同样的 DSH 配置/harness .env）：
+
+```sh
+eval "$(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/setup_env.ps1 -Format sh -AutoDetectHarnessPid)"
+```
+
+只检查不赋值：`powershell -ExecutionPolicy Bypass -File scripts\setup_env.ps1 -Check`
+（stderr 打印「已配置（长度 N，来源 …）」或「缺失」，stdout 为空；缺任一令牌退出码 1）。
+
+安全约定：
+- 脚本不写任何文件；状态行只报长度与来源，不回显 token 值。
+- `config/beacon.yaml` 不出现密钥；`beacon.example.yaml` 已列出全部 `BEACON_*` 环境变量清单。
+
+### 1.3 预检 5/5
+
+```powershell
+python -m beacon.cli preflight
+```
+
+通过时应看到（退出码 0）：
+
+```
+灯台 preflight：通过（5/5）
+  [OK  ] hive         ...hive.py status --json  N 张卡
+  [OK  ] lightmem     http://192.168.0.88:18443/health  HTTP 200 status=ok  token=已配置
+  [OK  ] lightharness http://127.0.0.1:60270/health  HTTP 200 status=ok  token=已配置
+  [OK  ] hiveteam     http://192.168.0.88:8787/api/status  HTTP 200
+  [OK  ] gitea        http://192.168.1.5:3000/api/v1/version  HTTP 200 version=...
+```
+
+排查：
+- `token=缺失(BEACON_*)`：回到 1.2；确认 `setup_env.ps1` 已 `Invoke-Expression` 到当前会话。
+- lightharness `/health` 不可达：检查本机 60270 服务是否在跑（TeleAgent 启动）；URL 可经 `BEACON_HARNESS_URL` 覆盖。
+- hive 探针失败：检查 `hive_dir` 配置 / `hive/hive.py` 是否存在。
+
+## 2. 人审队列闭环（`beacon approval`）
+
+草稿状态机：`auto_publish`（低风险自动通道，编排器自动判为 `approved`）/
+`need_approval`（待审）/ `approved`（人审通过，进派活器）/ `rejected`（驳回）。
+
+```powershell
+python -m beacon.cli approval list                 # 待审队列（N 张待审）
+python -m beacon.cli approval show D-0001          # 全文（frontmatter + 正文）
+python -m beacon.cli approval approve D-0001 --by skywalk
+python -m beacon.cli approval reject  D-0001 --by skywalk
+python -m beacon.cli approval approve --all --by skywalk
+```
+
+- 审批结果写回草稿 frontmatter：`approval`、`reviewed_by`、`reviewed_at`
+  （通过另写 `approved_by/approved_at`，驳回另写 `rejected_by/rejected_at`），正文与未知字段不丢。
+- 派活器（`dispatcher.load_approved_drafts`）**只读取 `approval: approved`**；
+  `need_approval` 未决草稿不会发卡，编排器在晨报注明「待审计：N 张待审」，并把
+  `dispatch.pending_approval` 写入运行结果 JSON。
+- 已 `approved`/`rejected` 的草稿不重复审批（CLI 返回码 2）。
+
+## 3. 告警与定时任务
+
+### 3.1 告警通道（`beacon/alert.py`）
+
+```powershell
+python -m beacon.alert --level error --title "run-night 失败" --message "exit code=1"
+```
+
+- 本地通道：追加 `alerts.jsonl`（`level/title/message/details/ts`）并写 `beacon.log`（`action=alert`）。
+- webhook：仅当 `BEACON_ALERT_WEBHOOK` 已配置时 POST；token 走 `BEACON_ALERT_TOKEN`
+  （兼容 `BEACON_ALERT_WEBHOOK_TOKEN`）加到 `Authorization: Bearer`。
+- webhook 发送失败**不抛异常**：返回 `webhook.status=failed`，`beacon.log` 写
+  `alert.webhook_failed`（`level=error`，token 与 query 已脱敏）。
+
+### 3.2 Windows 计划任务（`scripts/scheduler_setup.ps1`）
+
+```powershell
+# 注册每日 22:00 夜间值守（真实任务名 BeaconNightly）
+powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Register `
+  -ConfigPath G:\dswork\duan-light-merge\.beacon-data\beacon.yaml
+
+# 查询状态 / 导出任务 XML（证据）
+powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Status
+powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Export `
+  -ExportPath reports\scheduler_task.xml
+
+# 卸载
+powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Unregister
+```
+
+- 任务动作调用 `scheduler_setup.ps1 -Action RunNow`：先用 `setup_env.ps1 -AutoDetectHarnessPid`
+  在进程内装载凭据，再执行 `python -m beacon.cli run-night`，日志追加到
+  `reports/scheduler.log`；退出码非 0 时调用 `beacon.alert` 发告警。
+- 任务 XML（`reports/scheduler_task.xml`）只含命令行与日程，不含任何 token。
+- 注册参数 `-PythonPath` 建议显式传系统 Python（如 `C:\Python314\python.exe`），
+  避免指向临时运行时路径；`-At` 可改触发时间。
+
+## 4. 晨报双通道与成本列
+
+- 文件通道：`daily_report`（默认 `reports/daily.md`）始终落盘；可用
+  `python -m beacon.cli run-once` / `run-night` 生成，或直接调用
+  `beacon.report.write_daily(...)`。
+- 纯文本摘要：`beacon.report.render_digest(stats, conclusions, suggestions, pending_approval, cost_rows)`
+  输出无 Markdown 标记的单段文本（适合 IM / 短信 / webhook）。
+- webhook 通道：配置 `BEACON_REPORT_WEBHOOK`（及可选 `BEACON_REPORT_WEBHOOK_TOKEN`）后
+  `write_daily` 自动双通道投递；未配置静默跳过；发送失败不抛异常、不中断夜跑，
+  只记 `beacon.log` 的 `report.webhook_failed`（token/URL query 已脱敏）。
+- 成本列：配置 `ledger_path`（或传 `ledger_path=`）后，晨报追加「## 成本列」表格与
+  「**合计**」行（复用 `cost_report.card_cost_rows` / `render_cost_section`）；
+  纯文本摘要附「成本：合计 X tok / Y 元」；账本读取失败只记 `report.cost_failed`，晨报照常落盘。
+
+## 5. 夜跑验收（零网关 P0 门禁）
+
+- 验收器：`python scripts/verify_nogateway.py reports/night-<date>/ [--json]`
+  （rc=0 通过；P0 硬门禁 + 零网关原生契约：lightharness `X-Auth-Token`/port 60270、
+  lightmem `:18443`/`fact`+`memory_id`、`gateway_used: []`）。
+- 产物目录约定见 `reports/README.md`：`preflight.json`、`daily.md`、`cards.json`、
+  `lightmem_records.json`、`evidence/service_requests.jsonl`、`verify.json` 等。
+- 真跑前先完成第 1 节预检 5/5；真跑后必须 rc=0 才算通过，缺口如实记录，不 mark done。

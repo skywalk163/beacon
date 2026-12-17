@@ -13,8 +13,11 @@ drafts_dir: drafts
 log_file: beacon.log
 log_level: INFO
 
-# 晨间日报输出（P0 单通道：文件输出）
+# 晨间日报输出（文件 + webhook 双通道；webhook 走环境变量）
 daily_report: reports/daily.md
+
+# 卡片成本账本（可选；提供时晨报追加「## 成本列」与合计）
+ledger_path: ""
 
 # 审批分级表（T-0945 落地，配置不是代码）
 risk_rules: config/risk_rules.yaml
@@ -45,3 +48,24 @@ watch_interval_seconds: 60
 # 熔断阈值（T-0953 落地，可先配着）
 circuit_fail_threshold: 3
 circuit_alert_threshold: 10
+
+# ---------------------------------------------------------------------------
+# BEACON_* 环境变量清单（密钥只走环境变量，绝不写进本文件）
+# ---------------------------------------------------------------------------
+# 路径/开关覆盖（与上方配置项一一对应，优先级高于本文件）：
+#   BEACON_CONFIG              显式指定本配置文件路径
+#   BEACON_GOALS_DIR / BEACON_DRAFTS_DIR / BEACON_RESULTS_DIR
+#   BEACON_LOG_FILE / BEACON_DAILY_REPORT / BEACON_LEDGER_PATH
+#   BEACON_HIVE_DIR / BEACON_HARNESS_URL / BEACON_HARNESS_MODEL
+#   BEACON_LIGHTMEM_URL / BEACON_HIVETEAM_URL / BEACON_GITEA_URL
+#   BEACON_AUTO_DECOMPOSE      1/0 控制自动分解（默认 1）
+# 服务凭据（由 scripts/setup_env.ps1 从 DSH 配置 / harness .env / 进程环境读取）：
+#   BEACON_LIGHTMEM_TOKEN      lightmem agent token（DSH mcp-lightmem 配置）
+#   BEACON_LIGHTMEM_TENANT     lightmem tenant_id（收口写记忆必填）
+#   BEACON_LIGHTMEM_USER       lightmem user_id（收口写记忆必填）
+#   BEACON_HARNESS_TOKEN       lightharness X-Auth-Token（HARNESS_TOKEN）
+# 告警 / 日报 webhook（未配置则静默跳过，失败不中断夜跑）：
+#   BEACON_REPORT_WEBHOOK / BEACON_REPORT_WEBHOOK_TOKEN
+#   BEACON_ALERT_WEBHOOK  / BEACON_ALERT_TOKEN（兼容 BEACON_ALERT_WEBHOOK_TOKEN）
+# 可选数据源路径：
+#   BEACON_DSH_CONFIG          默认 %USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml

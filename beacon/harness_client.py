@@ -316,23 +316,24 @@ class HarnessClient:
         直连同一个 OpenAI 兼容模型网关（见 beacon/llm_client.py 说明——
         非 60282/18444 协议翻译网关）再试一次；兜底未配置则原样抛错。
         """
-        system = (
-            "你是任务分解器。把目标拆成 hive 任务卡草稿，"
-            "一张卡 = 一个 agent 一个会话能完成。"
-            "直接输出一个 JSON 数组，纯文本，不要 Markdown 代码围栏，"
-            "不要解释或多余文字。每项字段：title/repo/series/priority/"
-            "needs(数组)/verify(非空字符串)/depends_on(数组)/paths(数组)/"
-            "body(字符串)。"
-            "series 固定写 beacon-night；"
-            "needs 只能从这些词里选：code、docs、verify、python、pytest；"
-            "depends_on 一律为空数组 []——不要依赖任何已有卡（如 T-0970）；"
-            "每张卡都必须新增一个 pytest 用例文件（tests/test_英文小写.py），"
-            "verify 固定写 python -m pytest -q tests/该文件.py，"
-            "用例可以校验配套新增的文档内容；"
-            "只新增文档（*.md）与测试文件，不修改任何现有代码。"
+        # 真服务实测：system 约束一多，部分模型会转成散文/Markdown；
+        # 保持 system 极简，把字段契约放进 user 且明确要求纯 JSON 数组。
+        system = ("你是任务分解器。只输出 JSON 数组，不要 Markdown 代码围栏，"
+                  "不要解释，不要调用工具。")
+        ctx_text = json.dumps(context or {}, ensure_ascii=False)
+        user = (
+            f"目标：\n{goal_text}\n\n"
+            "请只输出一个以 [ 开头的 JSON 数组（正好 5 项）。每项字段："
+            "title(中文简短)、repo(\"beacon\")、series(\"beacon-night\")、"
+            "priority(\"P2\")、needs(数组，只能从 code/docs/verify/python/pytest 选)、"
+            "verify(字符串，固定 python -m pytest -q tests/test_<英文小写>.py)、"
+            "depends_on(空数组 [])、paths(数组，只列 tests/test_<同名>.py 与"
+            "可选 docs/<名>.md)、body(字符串，说明改动与断言)。"
+            "每项必须新增独立 tests/test_<英文小写>.py，不修改现有代码，"
+            "verify 的命令与 paths 中测试文件一致。"
+            + (f"\n仓库上下文：{ctx_text}" if context else "")
+            + "\n直接输出 JSON 数组。"
         )
-        ctx_text = json.dumps(context or {}, ensure_ascii=False, indent=2)
-        user = f"目标：\n{goal_text}\n\n仓库上下文：\n{ctx_text}"
         try:
             plan = self._parse_plan(self._decompose_via_harness(system, user))
         except (HarnessError, DecomposeParseError) as exc:

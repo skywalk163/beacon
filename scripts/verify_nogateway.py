@@ -466,13 +466,18 @@ def format_result(result: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="灯台 Beacon · 去网关真夜跑验收（P0 + 零网关判据）")
-    parser.add_argument("night_dir",
+    parser.add_argument("night_dir", nargs="?",
                         help="夜跑产物目录，例如 reports/night-2026-12-17-nogateway")
+    parser.add_argument("--dir", dest="night_dir_opt", default="",
+                        help="夜跑产物目录（--dir 写法，与位置参数等价）")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     parser.add_argument("--min-claimed", type=int, default=p0_mod.MIN_CLAIMED)
     parser.add_argument("--min-done", type=int, default=p0_mod.MIN_DONE)
     args = parser.parse_args(argv)
-    root = Path(args.night_dir)
+    night_dir_raw = args.night_dir_opt or args.night_dir
+    if not night_dir_raw:
+        parser.error("缺少夜跑产物目录（位置参数或 --dir）")
+    root = Path(night_dir_raw)
     if not root.exists() or not root.is_dir():
         if args.json:
             print(json.dumps({

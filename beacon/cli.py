@@ -14,6 +14,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import approval as approval_mod
 from . import config as cfg_mod
 from . import goals as goals_mod
 from . import log as log_mod
@@ -94,6 +95,59 @@ def cmd_status(args: argparse.Namespace, config: dict) -> int:
         print(f"  {goal['id']}  [{goal.get('status', 'active')}]  "
               f"{goal.get('priority', 'P2')}  {goal['title']}")
     return 0
+
+
+def cmd_approval(args: argparse.Namespace, config: dict) -> int:
+    """beacon approval：人审队列 list / show / approve / reject（含 --all）。"""
+    paths = _resolve_paths(config)
+    drafts = paths["drafts_dir"]
+    log_file = paths["log_file"]
+    action = getattr(args, "approval_action", None)
+    if action == "list":
+        pending = approval_mod.list_pending(drafts)
+        if not pending:
+            print("待审队列为空。")
+            return 0
+        print(f"待审队列（{len(pending)} 张待审）：")
+        for d in pending:
+            print(f"  {d.get('id')}  risk={d.get('risk', '?')}  "
+                  f"title={d.get('title', '')}")
+        return 0
+    if action == "show":
+        if not args.draft_id:
+            print("show 需要草稿 id", file=sys.stderr)
+            return 2
+        text = approval_mod.show_draft(drafts, args.draft_id)
+        sys.stdout.write(text)
+        if not text.endswith("\n"):
+            sys.stdout.write("\n")
+        return 0
+    if action == "approve":
+        if getattr(args, "all_pending", False):
+            done = approval_mod.approve_all(
+                drafts, reviewer=args.by, log_file=log_file)
+            print(f"已批准 {len(done)} 张待审草稿")
+            return 0
+        if not args.draft_id:
+            print("approve 需要草稿 id 或 --all", file=sys.stderr)
+            return 2
+        result = approval_mod.approve(
+            drafts, args.draft_id, reviewer=args.by, log_file=log_file)
+        print(f"{args.draft_id} → {result.get('approval')} "
+              f"（审批人 {result.get('reviewed_by')}）")
+        return 0
+    if action == "reject":
+        if not args.draft_id:
+            print("reject 需要草稿 id", file=sys.stderr)
+            return 2
+        result = approval_mod.reject(
+            drafts, args.draft_id, reviewer=args.by, log_file=log_file)
+        print(f"{args.draft_id} → {result.get('approval')} "
+              f"（审批人 {result.get('reviewed_by')}）")
+        return 0
+    print("用法：beacon approval {list|show|approve|reject} ...",
+          file=sys.stderr)
+    return 2
 
 
 def cmd_preflight(args: argparse.Namespace, config: dict) -> int:
@@ -178,6 +232,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--goal", default=None, help="目标 id（如 G-0001）")
     p_status.set_defaults(func=cmd_status)
 
+    p_approval = sub.add_parser(
+        "approval", help="人审队列闭环：list / show / approve / reject")
+    ap_sub = p_approval.add_subparsers(dest="approval_action", required=True)
+    ap_list = ap_sub.add_parser("list", help="列出待审草稿")
+    ap_list.set_defaults(func=cmd_approval)
+
+    ap_show = ap_sub.add_parser("show", help="展示草稿全文（frontmatter+正文）")
+    ap_show.add_argument("draft_id", help="草稿 id（D-0001）")
+    ap_show.set_defaults(func=cmd_approval)
+
+    ap_approve = ap_sub.add_parser("approve", help="批准草稿（或 --all 批量）")
+    ap_approve.add_argument("draft_id", nargs="?", default=None,
+                            help="草稿 id（D-0001）")
+    ap_approve.add_argument("--all", dest="all_pending", action="store_true",
+                            help="批准全部待审草稿")
+    ap_approve.add_argument("--by", default=None, help="审批人（默认当前用户）")
+    ap_approve.set_defaults(func=cmd_approval)
+
+    ap_reject = ap_sub.add_parser("reject", help="驳回草稿")
+    ap_reject.add_argument("draft_id", help="草稿 id（D-0001）")
+    ap_reject.add_argument("--by", default=None, help="审批人（默认当前用户）")
+    ap_reject.set_defaults(func=cmd_approval)
+
     p_preflight = sub.add_parser(
         "preflight", help="真服务连通性预检（只探不写）")
     p_preflight.add_argument("--json", action="store_true",
@@ -220,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     config = cfg_mod.load_config()
     try:
         return args.func(args, config)
-    except goals_mod.GoalError as exc:
+    except (goals_mod.GoalError, approval_mod.ApprovalError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
 

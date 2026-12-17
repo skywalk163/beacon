@@ -35,6 +35,7 @@ from . import circuit_breaker as cb_mod
 from . import closer as closer_mod
 from . import config as cfg_mod
 from . import decomposer as dec_mod
+from . import approval as approval_mod
 from . import dispatcher as disp_mod
 from . import goals as goals_mod
 from . import harness_client as hc_mod
@@ -395,6 +396,12 @@ def run_once(config: dict | None = None, *,
     # -- 3) 派活（approved 草稿 → hive 卡片）----------------------------
     dispatch_info = {"planned": [], "published": [], "errors": []}
     try:
+        pending_approval = approval_mod.count_pending(drafts_dir)
+    except Exception as exc:  # noqa: BLE001
+        pending_approval = 0
+        _record_error("approval.pending", exc)
+    dispatch_info["pending_approval"] = pending_approval
+    try:
         approved = disp_mod.load_approved_drafts(drafts_dir)
     except Exception as exc:  # noqa: BLE001
         approved = []
@@ -528,23 +535,37 @@ def run_once(config: dict | None = None, *,
             f"{circuit_state.get('trip_reason') or '未知原因'}），"
             "需人工 recover(operator) 后恢复"
             + (f"；现场快照 {snapshot_path}" if snapshot_path else ""))
+    if pending_approval > 0:
+        suggestions.append(f"待审计：{pending_approval} 张待审")
+    ledger_raw = str(config.get("ledger_path") or "").strip()
+    ledger_path = None
+    if ledger_raw:
+        ledger_path = (Path(ledger_raw) if Path(ledger_raw).is_absolute()
+                       else root / ledger_raw)
     if dry_run:
         report_info = {
             "path": str(report_path),
             "written": False,
             "stats": stats,
-            "preview": report_mod.render_daily(stats, conclusions,
-                                               suggestions),
+            "pending_approval": pending_approval,
+            "preview": report_mod.render_daily(
+                stats, conclusions, suggestions,
+                pending_approval=pending_approval),
         }
     else:
         try:
             written = report_mod.write_daily(
-                report_path, stats, conclusions, suggestions)
+                report_path, stats, conclusions, suggestions,
+                pending_approval=pending_approval,
+                ledger_path=ledger_path)
             report_info = {"path": str(written), "written": True,
-                           "stats": stats}
+                           "stats": stats,
+                           "pending_approval": pending_approval}
         except Exception as exc:  # noqa: BLE001
             report_info = {"path": str(report_path), "written": False,
-                           "stats": stats, "error": str(exc)}
+                           "stats": stats,
+                           "pending_approval": pending_approval,
+                           "error": str(exc)}
             _record_error("report", exc)
 
     # -- 状态落盘（dry-run 绝不写）--------------------------------------

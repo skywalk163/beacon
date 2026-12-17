@@ -115,3 +115,20 @@ python scripts/verify_nogateway.py reports/night-<date>-nogateway --json
 - 若真夜跑未达标，必须保留原始产物并如实记录缺口，不得用 mock 或兼容网关冒充直连，也不得调低口径。
 
 > AI生成
+
+## 真夜跑去网关实测摘要（T-0979，2026-12-17）
+
+- 产物目录：`reports/night-2026-12-17-nogateway/`
+- 预检：`preflight.json` ok=true（5/5）；lightharness `http://127.0.0.1:60270/health`，lightmem `http://192.168.0.88:18443/health`
+- 领卡/完成：领 5 卡（T-1013、T-1014、T-1015、T-1016、T-1017）、完 5 张、失败 0 张；每卡 `verify_strength=strong-pass`
+- lightmem 真写入 memory_id（visibility=tenant）：
+  - T-1013 `001a2843e1cbc43907281af901eb9`
+  - T-1014 `001a2843ec6b448df07368413abbc`
+  - T-1015 `001a2843f70ea861b3c4b0f163f6c`
+  - T-1016 `001a28440323db6615d38d77d4e6a`
+  - T-1017 `001a28440e4bdf496c7d076e4a72d`
+- 零人工：5 张草稿均走 `auto_decompose.auto_publish`；审计含 5 条 `closer.close`；人工动作 0 条
+- 零网关：`gateway_used=[]`；`service_requests.jsonl` 含 2 条 lightharness（`X-Auth-Token`、chat 带 `session_id`）与 5 条 lightmem（原生字段、端口 18443、响应含 `memory_id`）；产物中无 60282/18444 引用
+- 晨报原文：`昨夜灯台值守：领 5 卡、完 5 张、失败 0 张`
+- 验收：`verify_nogateway.py --dir reports/night-2026-12-17-nogateway` rc=0；`verify_night_run.py` rc=0（见 `verify_nogateway.json` / `verify.json`）
+- 运行说明：Windows 上 `sh scripts/run_night.sh` 的 MSYS 路径转换使 `PYTHONPATH` 不可用，本夜采用与脚本等价的 CLI 步骤（preflight → run-night → 归档 → 验收）直跑。`run_night.json` 保留首轮自动分解/发布记录（5 张草稿、`gateway_used=[]`），`run_night_resume.json` 为真实 worker 完成 5 卡后的续跑收口记录（closed 5、stop_reason=goals_done）。

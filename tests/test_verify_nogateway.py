@@ -298,6 +298,9 @@ def test_cli_exit_codes(tmp_path, capsys):
     assert verify_ng.main([str(root), "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True
+    assert verify_ng.main(["--dir", str(root), "--json"]) == 0
+    out_dir = json.loads(capsys.readouterr().out)
+    assert out_dir["ok"] is True
 
     _write_json(root / "gateway.json", {"gateway_used": ["x"]})
     assert verify_ng.main([str(root), "--json"]) == 1

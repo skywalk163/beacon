@@ -19,6 +19,7 @@ DEFAULTS: dict = {
     "log_file": "beacon.log",
     "log_level": "INFO",
     "daily_report": "reports/daily.md",
+    "ledger_path": "",
     "risk_rules": "config/risk_rules.yaml",
     "agents_csv": "config/agents.csv",
     "hive_dir": "",
