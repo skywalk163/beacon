@@ -10,12 +10,15 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 from . import config as cfg_mod
 from . import goals as goals_mod
 from . import log as log_mod
+from . import orchestrator as orch_mod
+from . import preflight as preflight_mod
 
 
 def _resolve_paths(config: dict) -> dict:
@@ -93,6 +96,65 @@ def cmd_status(args: argparse.Namespace, config: dict) -> int:
     return 0
 
 
+def cmd_preflight(args: argparse.Namespace, config: dict) -> int:
+    """beacon preflight：五类真服务只读连通性预检。"""
+    root = args.root or None
+    report = preflight_mod.run_preflight(config, root=root)
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(preflight_mod.format_report(report))
+    return 0 if report.get("ok") else 1
+
+
+def cmd_run_once(args: argparse.Namespace, config: dict) -> int:
+    """beacon run-once：真跑一轮（--dry-run 只读演练，零写副作用）。
+
+    真跑前预检未通过直接拒绝；dry-run 是只读安全演练，预检未通过仍会
+    把报告显式打出来，并继续产出只读计划（绝不写任何业务数据）。
+    """
+    root = args.root or None
+    report = preflight_mod.run_preflight(config, root=root)
+    if not report.get("ok") and not args.dry_run:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "preflight": report},
+                             ensure_ascii=False, indent=2))
+        else:
+            print(preflight_mod.format_report(report))
+            print("预检未通过，拒绝启动 run-once。", file=sys.stderr)
+        return 1
+    result = orch_mod.run_once(
+        config, root=root, dry_run=bool(args.dry_run), preflight=report)
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(preflight_mod.format_report(report))
+        if not report.get("ok"):
+            print("警告：预检未通过，dry-run 只输出只读计划，"
+                  "不会启动真跑。", file=sys.stderr)
+        print(orch_mod.format_run_result(result))
+    return 0 if not result.get("errors") else 1
+
+
+def cmd_run_night(args: argparse.Namespace, config: dict) -> int:
+    """beacon run-night：预检 → 夜跑循环 → 晨报。"""
+    root = args.root or None
+    try:
+        result = orch_mod.run_night(
+            config, root=root, dry_run=bool(args.dry_run),
+            max_iterations=args.max_iterations, max_hours=args.max_hours,
+            interval_seconds=args.interval)
+    except preflight_mod.PreflightError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(preflight_mod.format_report(result.get("preflight") or {}))
+        print(orch_mod.format_night_result(result))
+    return 0 if result.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="beacon", description="灯台 Beacon · OPC 编排层 CLI")
@@ -115,6 +177,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="目标队列总览 / 查单个目标")
     p_status.add_argument("--goal", default=None, help="目标 id（如 G-0001）")
     p_status.set_defaults(func=cmd_status)
+
+    p_preflight = sub.add_parser(
+        "preflight", help="真服务连通性预检（只探不写）")
+    p_preflight.add_argument("--json", action="store_true",
+                             help="输出结构化 JSON 报告")
+    p_preflight.add_argument("--root", default=None,
+                             help="beacon 数据根目录（默认仓根）")
+    p_preflight.set_defaults(func=cmd_preflight)
+
+    p_run_once = sub.add_parser(
+        "run-once", help="真跑一轮编排（--dry-run 只读演练）")
+    p_run_once.add_argument("--dry-run", action="store_true",
+                            help="连真服务读状态但不发卡/不建会话/不写记忆")
+    p_run_once.add_argument("--json", action="store_true",
+                            help="输出结构化 JSON")
+    p_run_once.add_argument("--root", default=None,
+                            help="beacon 数据根目录（默认仓根）")
+    p_run_once.set_defaults(func=cmd_run_once)
+
+    p_run_night = sub.add_parser(
+        "run-night", help="夜跑入口：预检 → 循环编排 → 晨报")
+    p_run_night.add_argument("--dry-run", action="store_true",
+                             help="只跑一轮只读演练")
+    p_run_night.add_argument("--max-iterations", type=int, default=12,
+                             help="最大轮次（默认 12）")
+    p_run_night.add_argument("--max-hours", type=float, default=None,
+                             help="最长运行小时数（默认不限）")
+    p_run_night.add_argument("--interval", type=float, default=None,
+                             help="轮次间隔秒数（默认配置 watch_interval_seconds）")
+    p_run_night.add_argument("--json", action="store_true",
+                             help="输出结构化 JSON")
+    p_run_night.add_argument("--root", default=None,
+                             help="beacon 数据根目录（默认仓根）")
+    p_run_night.set_defaults(func=cmd_run_night)
     return parser
 
 
