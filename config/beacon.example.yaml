@@ -1,0 +1,35 @@
+# 灯台 Beacon 配置示例（复制为 config/beacon.yaml 后按需修改）
+# 优先级：环境变量 BEACON_<键名大写> > 本文件 > 内置默认值
+# 密钥（webhook/日报通道凭据）不进仓：只走环境变量，例如
+#   BEACON_WEBHOOK_TOKEN=xxxx
+
+# 目标队列目录（一个目标一个 Markdown 文件）
+goals_dir: goals
+
+# 分解器草稿目录（T-0945 落地）
+drafts_dir: drafts
+
+# 审计日志：每次自动动作一行
+log_file: beacon.log
+log_level: INFO
+
+# 晨间日报输出（P0 单通道：文件输出）
+daily_report: reports/daily.md
+
+# 审批分级表（T-0945 落地，配置不是代码）
+risk_rules: config/risk_rules.yaml
+
+# agent 能力表（派活器匹配用，T-0946 落地）
+agents_csv: config/agents.csv
+
+# hive 协调仓目录（空 = 用 hive CLI 默认发现）
+hive_dir: ""
+
+# 看门狗参数
+lease_minutes: 120
+max_retries: 3
+watch_interval_seconds: 60
+
+# 熔断阈值（T-0953 落地，可先配着）
+circuit_fail_threshold: 3
+circuit_alert_threshold: 10
