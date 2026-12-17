@@ -67,3 +67,51 @@ reports/
 - `zero_human`：零人工结论（人审草稿、审批记录、人工动作、原因）
 - `checks`：`preflight_ok` / `claimed_ok` / `done_ok` / `results_ok` / `memories_ok` / `daily_ok` / `zero_human_ok`
 - `reasons`：未通过原因列表
+## 有网关 vs 无网关：证据口径说明（W-5 / T-0970）
+
+T-0960 的真夜跑（`reports/night-2026-12-17/`）通过临时兼容网关（lightharness 60282 / lightmem 18444）翻译协议才过了 P0 门禁；W-1~W-4 修复后必须关掉全部兼容网关，只靠灯台代码直连真服务再跑一夜，产物目录命名为 `reports/night-<date>-nogateway/`。两类证据口径差异如下：
+
+| 判据 | 有网关（T-0960，历史参考） | 无网关（T-0970 必须满足） |
+| --- | --- | --- |
+| lightharness URL | 可为 `:60282` 协议翻译网关 | 必须为真实端口（如 `127.0.0.1:60270`），不得出现 60282 类端口或 `/gateway` `/compat` `/translate` 路径 |
+| lightmem URL | 可为 `:18444` schema 兼容网关 | 必须为 `:18443`（真 lightmem 原生端口），不得出现 18444 |
+| 鉴权头 | 网关可把 `X-Auth-Token` 翻译成 `Authorization: Bearer` | lightharness 原生 `X-Auth-Token`；trace 中出现 `Authorization` 判为翻译痕迹 |
+| 请求字段 | 网关可把 `content` 翻译为 `fact` 等 schema | lightmem payload 原生字段：`tenant_id/user_id/memory_kind/fact/visibility/permission/tags`；不得含旧 `content`；响应含 `memory_id` |
+| lightharness 会话 | 网关注入最近 session_id | chat payload 自身带 `session_id` |
+| 网关声明 | 无要求 | 产物顶层 JSON / `gateway.json` 记录 `gateway_used: []`（非空或缺失均判红） |
+| 请求 trace | 无要求 | `service_requests.jsonl` 每行一条脱敏请求记录（只写 URL、header 名、payload/response 字段名，**不写 token 值**） |
+
+### 无网关产物新增文件
+
+`reports/night-<date>-nogateway/` 在原有 P0 产物基础上，必须包含：
+
+```
+├── gateway.json              # {"gateway_used": []}（也可写在 run_night.json/preflight.json 顶层）
+└── service_requests.jsonl    # 脱敏请求 trace，至少各 1 条 lightharness / lightmem 记录：
+                              # lightharness: url + header_names 含 X-Auth-Token + payload_keys 含 session_id
+                              # lightmem:   url 端口 18443 + payload_keys 含 fact/tenant_id/user_id/
+                              #             memory_kind/visibility/permission/tags + response_keys 含 memory_id
+```
+
+### 证据由谁产出（T-0970 接线，禁止手写）
+
+- `service_requests.jsonl`：由 `beacon/reqtrace.py` 在真实请求发出时自动追加
+  （`harness_client._post` 记 lightharness、`closer._default_poster` 记 lightmem；
+  只记字段名，不记 token 值）。run_night.sh 设 `BEACON_TRACE_PATH` 指向数据根
+  `evidence/service_requests.jsonl`，跑完归档进产物目录；每次夜跑全新 trace。
+- `gateway_used: []`：由 `beacon run-night` 顶层结果写入（beacon 自身无兼容网关
+  代码路径），随 `run_night.json` 归档。
+- 以上两个证据均不得手写或事后伪造；缺证据时 `verify_nogateway.py` 会如实判红
+  （`request_trace_missing` / `gateway_used_field_missing`）。
+
+### 验收命令
+
+```sh
+python scripts/verify_nogateway.py reports/night-<date>-nogateway --json
+```
+
+- 判据 = P0 硬门禁（复用 `verify_night_run.py`）+ 零网关判据（真实端口 / 原生契约 / `gateway_used: []` / 无翻译痕迹）。
+- 退出码：`0` 通过；`1` 未通过（`reasons` 中以 `p0:` 前缀区分 P0 原因、`nogateway:` 前缀区分零网关原因）；`2` 产物目录不存在。
+- 若真夜跑未达标，必须保留原始产物并如实记录缺口，不得用 mock 或兼容网关冒充直连，也不得调低口径。
+
+> AI生成

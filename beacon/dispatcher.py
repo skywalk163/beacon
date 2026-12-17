@@ -88,6 +88,39 @@ def match_agent(draft: dict, agents: list[dict]) -> str | None:
     return None
 
 
+def sanitize_needs(draft: dict, agents: list[dict]) -> list[str]:
+    """needs 消毒：LLM 常把句子塞进 needs，hive 校验会整卡拒收。
+
+    只保留 agents.csv 里声明过的能力词（abilities+capabilities 并集）；
+    一个都不剩时回落 ``["docs"]``（夜间卡全是文档/测试类，docs 必有承接）。
+    """
+    known: set[str] = set()
+    for agent in agents:
+        known.update(agent.get("abilities") or [])
+        known.update(agent.get("capabilities") or [])
+    needs = [str(n).strip() for n in _as_list(draft.get("needs", []))]
+    kept = [n for n in needs if n in known]
+    return kept or ["docs"]
+
+
+def sanitize_verify(draft: dict) -> str:
+    """verify 消毒：LLM 常把口径说明写进 verify，hive 只收可执行命令。
+
+    从文本中抠出 pytest 命令（优先 python -m pytest 形态），规范化为
+    ``python -m pytest -q <tests路径>``；找不到测试路径时回落全量
+    ``python -m pytest -q tests``。口径说明留在 body，不丢信息。
+    """
+    text = str(draft.get("verify", "")).strip()
+    m = (re.search(r"python3?\s+-m\s+pytest\s+(?:-[a-zA-Z]\s+)*"
+                   r"(tests/[A-Za-z0-9_\-./]+\.py)", text)
+         or re.search(r"pytest\s+(?:-[a-zA-Z]+\s+)*"
+                      r"(tests/[A-Za-z0-9_\-./]+\.py)", text)
+         or re.search(r"(tests/[A-Za-z0-9_\-./]+\.py)", text))
+    if m:
+        return "python -m pytest -q " + m.group(1)
+    return "python -m pytest -q tests"
+
+
 # ---------------------------------------------------------------------------
 # 草稿读取与拓扑排序
 # ---------------------------------------------------------------------------
@@ -158,11 +191,16 @@ def publish_card(draft: dict, hive_dir: str | Path,
     返回 {"id": T-XXXX, "agent": ..., "status": published|lost|failed}。
     push 被拒（被抢）→ status=lost，交给看门狗，不算失败。
     """
+    # series 消毒：LLM 分解产出的 series 常拿目标中文名，而 hive 系列名
+    # 规则是 [a-z0-9][a-z0-9-]{0,31}；非法时回落 beacon-night，不让整卡丢失。
+    series = str(draft.get("series", "")).strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", series):
+        series = "beacon-night"
     cmd = [
         sys.executable, "hive.py", "--dir", str(hive_dir), "task", "new",
         "--project", "beacon",
         "--repo", str(draft.get("repo", "beacon")),
-        "--series", str(draft.get("series", "")),
+        "--series", series,
         "--title", str(draft["title"]),
         "--verify", str(draft["verify"]),
     ]
@@ -239,6 +277,10 @@ def dispatch(drafts_dir: str | Path, hive_dir: str | Path,
     results = []
     for draft in drafts:
         agent = match_agent(draft, agents)
+        # needs 消毒：句子型 needs 会被 hive 校验整卡拒收（T-0970 实测）
+        draft["needs"] = sanitize_needs(draft, agents)
+        # verify 消毒：口径说明混进 verify 同样整卡拒收；只留机器命令
+        draft["verify"] = sanitize_verify(draft)
         results.append(publish_card(draft, hive_dir, agent=agent,
                                     runner=runner))
     return results

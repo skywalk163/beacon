@@ -18,6 +18,7 @@ from pathlib import Path
 
 from . import goals as goals_mod
 from . import log as log_mod
+from . import reqtrace
 
 LIGHTMEM_DEFAULT = "http://192.168.0.88:18443"
 
@@ -66,16 +67,22 @@ def list_landed(results_dir: str | Path) -> list[str]:
 
 def _default_poster(url: str, payload: dict, token: str = "",
                     timeout: float = 10.0) -> dict:
+    headers = {"Content-Type": "application/json; charset=utf-8",
+               "Accept": "application/json"}
     req = urllib.request.Request(
         url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json; charset=utf-8",
-                 "Accept": "application/json"}, method="POST")
+        headers=headers, method="POST")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+        headers = dict(headers)
+        headers["Authorization"] = "Bearer ***"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout) as resp:
         raw = resp.read()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    # 零网关证据：只记真实请求的字段名，不记 token 值与业务内容
+    reqtrace.record("lightmem", url, headers, payload, data)
+    return data
 
 
 def _http_status(exc: BaseException) -> int | None:
@@ -218,6 +225,39 @@ def collect_close(results_dir: str | Path, goals_dir: str | Path,
                 pass  # 目标已收口/状态流转问题不阻塞收口清单
         memory_id = str((memory or {}).get("memory_id")
                         or (memory or {}).get("id") or "")
+        # 沉淀证据落盘（T-0970 验收器口径）：evidence/lightmem_records.json，
+        # {"memories": [...]} 追加合并；缺这条证据验收器会判 memory_missing。
+        evidence_path = Path(results_dir).resolve().parent / "evidence" / \
+            "lightmem_records.json"
+        try:
+            existing: list = []
+            if evidence_path.is_file():
+                try:
+                    data = json.loads(evidence_path.read_text(
+                        encoding="utf-8"))
+                    existing = data.get("memories", data) \
+                        if isinstance(data, dict) else data
+                except (OSError, ValueError):
+                    existing = []
+            if memory_id and not any(
+                    str(r.get("memory_id") or r.get("id") or "") == memory_id
+                    for r in existing if isinstance(r, dict)):
+                existing.append({
+                    "card_id": card_id, "memory_id": memory_id,
+                    "visibility": "tenant",
+                    "tenant_id": str((memory or {}).get("tenant_id", "")),
+                    "user_id": str((memory or {}).get("user_id", "")),
+                    "memory_kind": "fact",
+                    "fact": f"[beacon 收口] {card_id}",
+                    "tags": ["beacon"],
+                })
+            evidence_path.parent.mkdir(parents=True, exist_ok=True)
+            evidence_path.write_text(
+                json.dumps({"memories": existing}, ensure_ascii=False,
+                           indent=2),
+                encoding="utf-8")
+        except OSError:
+            pass  # 证据落盘失败不阻塞收口
         log_mod.audit(log_file, "closer.close", card_id=card_id,
                       goal_id=goal_id, memory_id=memory_id)
         closed.append({

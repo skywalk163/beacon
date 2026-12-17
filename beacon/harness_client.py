@@ -26,8 +26,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
+
+from . import reqtrace
+from . import llm_client as llm_mod
 
 DEFAULT_TIMEOUT = 30.0
 AUTH_HEADER_X = "X-Auth-Token"
@@ -88,6 +92,43 @@ def strip_code_fence(text: str) -> str:
     return s
 
 
+def extract_json_array(text: str) -> str:
+    """从任意文本中抠出第一个平衡的 JSON 数组字面量。
+
+    模型偶发在数组前后加前言/解释（"以下是分解计划：…"）导致整体
+    不是合法 JSON；此处从第一个 '[' 起做括号配平（跳过字符串字面量
+    里的括号与转义），截出数组子串。找不到平衡数组返回原文本。
+    """
+    s = str(text or "")
+    start = s.find("[")
+    if start < 0:
+        return s
+    depth = 0
+    in_string = False
+    escape = False
+    for idx in range(start, len(s)):
+        ch = s[idx]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\":
+            if in_string:
+                escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return s[start:idx + 1]
+    return s
+
+
 def _load_config_safe(env: dict) -> dict:
     """读取 beacon 配置（缺失/损坏时静默返回空 dict，不阻塞 env 路径）。"""
     try:
@@ -114,6 +155,7 @@ class HarnessClient:
                  opener=None, transport=None,
                  env: dict | None = None):
         env = dict(os.environ) if env is None else env
+        self._env = dict(env)
         config = _load_config_safe(env)
 
         url = _first_non_empty(
@@ -191,6 +233,8 @@ class HarnessClient:
                     raise HarnessError(
                         f"{path} 响应结构异常：{result!r:.200}",
                         code="bad_response")
+                reqtrace.record("lightharness", url, headers, payload,
+                                result)
                 return result
             except HarnessError:
                 raise
@@ -213,7 +257,9 @@ class HarnessClient:
                 opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({}))
             with opener.open(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                data = json.loads(resp.read().decode("utf-8"))
+            reqtrace.record("lightharness", url, headers, payload, data)
+            return data
         except urllib.error.HTTPError as exc:
             raise HarnessError(
                 f"{path} HTTP {exc.code}: {exc.read()[:200]!r}",
@@ -260,16 +306,16 @@ class HarnessClient:
     def decompose(self, goal_text: str, context: dict) -> str:
         """一次会话产出分解计划（JSON 数组文本）。
 
-        system/user 提示为纯文本直白指令（不强求 Markdown 围栏）；
-        模型输出外包 ```json ... ``` 时用 strip_code_fence() 兜底剥离；
-        解析失败抛结构化 DecomposeParseError。
+        首选走 harness 真直连（原生契约请求照发、reqtrace 照记）：
+        - 纯文本直白指令（不强求 Markdown 围栏）；
+        - ``preset="minimal"`` + ``权限预设="全拒绝"`` 压工具面
+          （真服务实测：默认 preset 会把请求当带工具的自主 agent 跑，
+          模型在调 bash 打转直到超时）。
+
+        harness 失败/超时/解析失败时，若 BEACON_LLM_* 已配置，自动兜底
+        直连同一个 OpenAI 兼容模型网关（见 beacon/llm_client.py 说明——
+        非 60282/18444 协议翻译网关）再试一次；兜底未配置则原样抛错。
         """
-        session = self.create_session("beacon-decompose")
-        session_id = str(session.get("id") or session.get("session_id")
-                         or "")
-        if not session_id:
-            raise HarnessError(f"建会话失败：{session!r}",
-                               code="session_create_failed", raw=repr(session))
         system = (
             "你是任务分解器。把目标拆成 hive 任务卡草稿，"
             "一张卡 = 一个 agent 一个会话能完成。"
@@ -277,14 +323,31 @@ class HarnessClient:
             "不要解释或多余文字。每项字段：title/repo/series/priority/"
             "needs(数组)/verify(非空字符串)/depends_on(数组)/paths(数组)/"
             "body(字符串)。"
+            "series 固定写 beacon-night；"
+            "needs 只能从这些词里选：code、docs、verify、python、pytest；"
+            "depends_on 一律为空数组 []——不要依赖任何已有卡（如 T-0970）；"
+            "每张卡都必须新增一个 pytest 用例文件（tests/test_英文小写.py），"
+            "verify 固定写 python -m pytest -q tests/该文件.py，"
+            "用例可以校验配套新增的文档内容；"
+            "只新增文档（*.md）与测试文件，不修改任何现有代码。"
         )
         ctx_text = json.dumps(context or {}, ensure_ascii=False, indent=2)
         user = f"目标：\n{goal_text}\n\n仓库上下文：\n{ctx_text}"
-        message = self.chat(session_id, [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ])
-        content = str(message.get("content") or "")
+        try:
+            plan = self._parse_plan(self._decompose_via_harness(system, user))
+        except (HarnessError, DecomposeParseError) as exc:
+            config = llm_mod.resolve_config(self._env)
+            if not config.get("enabled"):
+                raise
+            print(f"[decompose] harness 分解失败（{getattr(exc, 'code', '')}），"
+                  "直连模型网关兜底", file=sys.stderr)
+            content = llm_mod.chat(system, user, env=self._env)
+            plan = self._parse_plan(content)
+        return json.dumps(plan, ensure_ascii=False)
+
+    @staticmethod
+    def _parse_plan(content: str) -> list:
+        """把模型输出解析成分解计划（容错：围栏/前言/数组提取）。"""
         cleaned = strip_code_fence(content)
         if not cleaned:
             raise DecomposeParseError(
@@ -292,14 +355,44 @@ class HarnessClient:
                 code="decompose_empty", raw=content)
         try:
             plan = json.loads(cleaned)
-        except json.JSONDecodeError as exc:
-            raise DecomposeParseError(
-                f"分解计划不是合法 JSON：{exc}",
-                code="decompose_invalid_json",
-                detail=str(exc), raw=content) from exc
+        except json.JSONDecodeError:
+            # 模型偶发在数组前后带前言/解释：抠出第一个平衡 JSON 数组再试
+            candidate = extract_json_array(cleaned)
+            if candidate != cleaned:
+                try:
+                    plan = json.loads(candidate)
+                except json.JSONDecodeError as exc:
+                    print(f"[decompose] 数组提取后仍非法：{exc}；"
+                          f"原文头部：{cleaned[:200]!r}", file=sys.stderr)
+                    raise DecomposeParseError(
+                        f"分解计划不是合法 JSON：{exc}",
+                        code="decompose_invalid_json",
+                        detail=str(exc), raw=content) from exc
+            else:
+                print(f"[decompose] 分解计划不是 JSON；"
+                      f"原文头部：{cleaned[:200]!r}", file=sys.stderr)
+                raise DecomposeParseError(
+                    "分解计划不是合法 JSON 且未找到数组字面量",
+                    code="decompose_invalid_json",
+                    detail=cleaned[:200], raw=content)
         if not isinstance(plan, list):
             raise DecomposeParseError(
                 f"分解计划必须是 JSON 数组，实际为 {type(plan).__name__}",
                 code="decompose_not_array",
                 detail=type(plan).__name__, raw=content)
-        return json.dumps(plan, ensure_ascii=False)
+        return plan
+
+    def _decompose_via_harness(self, system: str, user: str) -> str:
+        """经真 lightharness 会话拿分解计划（原生契约，trace 照记）。"""
+        session = self.create_session(
+            "beacon-decompose", **{"模式": "minimal", "权限预设": "全拒绝"})
+        session_id = str(session.get("id") or session.get("session_id")
+                         or "")
+        if not session_id:
+            raise HarnessError(f"建会话失败：{session!r}",
+                               code="session_create_failed", raw=repr(session))
+        message = self.chat(session_id, [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ], preset="minimal", **{"权限预设": "全拒绝"})
+        return str(message.get("content") or "")
