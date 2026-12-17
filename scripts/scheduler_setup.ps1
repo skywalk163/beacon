@@ -11,8 +11,9 @@
   - Export     ：导出任务 XML（Task Scheduler 原生格式）
   - RunNow     ：加载环境凭据后执行 `python -m beacon.cli run-night`，失败发告警
 
-  凭据不写进任务参数/XML：RunNow 时由 scripts/setup_env.ps1 从 DSH 配置与
-  lightharness 进程环境/.env 读取，只存在于当前进程环境变量。
+  凭据不写进任务参数/XML：RunNow 先由 scripts/setup_env.ps1 从 DSH 配置与
+  lightharness 进程环境/.env 做文件级兜底，再由 beacon.credential 从 Windows
+  凭据管理器（值守级，T-1018）补齐；两者都只进当前进程环境，不落盘。
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Register
@@ -62,6 +63,7 @@ switch ($Action) {
         Set-Location -LiteralPath $RepoRoot
         if ($ConfigPath) { $env:BEACON_CONFIG = $ConfigPath }
         if (Test-Path -LiteralPath $SetupEnvScript) {
+            # 文件级兜底（旧装机方式）：从 DSH 配置 / harness .env 读取
             $assignments = & $SetupEnvScript -RepoRoot $RepoRoot -AutoDetectHarnessPid 2>$null
             if ($assignments) {
                 Invoke-Expression ($assignments -join "`n")
@@ -74,6 +76,19 @@ switch ($Action) {
         $stamp = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
         Add-Content -LiteralPath $LogPath -Encoding UTF8 `
             -Value ("[{0}] beacon run-night 启动 (RepoRoot={1})" -f $stamp, $RepoRoot)
+        # T-1018：值守级凭据自检。计划任务拉起的是全新进程，这里不依赖任何
+        # 手工 export；缺凭据就立刻失败并发 critical 告警，别带着空 token 跑一夜。
+        & $PythonPath -m beacon.credential --status --json *>> $LogPath
+        & $PythonPath -m beacon.credential --require *>> $LogPath
+        if ($LASTEXITCODE -ne 0) {
+            Add-Content -LiteralPath $LogPath -Encoding UTF8 `
+                -Value ("[{0}] credential.require 失败（exit {1}）" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $LASTEXITCODE)
+            & $PythonPath -m beacon.alert --level critical `
+                --title 'beacon 值守凭据缺失，夜跑拒绝启动' `
+                --message 'credential.require 失败：先跑 scripts/install_credentials.ps1 -Action Status 查看脱敏来源' `
+                --log-file (Join-Path $RepoRoot 'beacon.log') *>> $LogPath
+            exit $LASTEXITCODE
+        }
         & $PythonPath -m beacon.cli run-night *>> $LogPath
         $code = $LASTEXITCODE
         Add-Content -LiteralPath $LogPath -Encoding UTF8 `

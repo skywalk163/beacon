@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import approval as approval_mod
 from . import config as cfg_mod
+from . import credential as credential_mod
 from . import goals as goals_mod
 from . import log as log_mod
 from . import orchestrator as orch_mod
@@ -294,6 +295,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    # T-1018：值守级凭据（进程 env → Credential Manager → 用户级 env）。
+    # 计划任务拉起的是全新进程，这一步让 preflight/harness 不依赖手工 export。
+    credential_mod.load_into_environ()
     config = cfg_mod.load_config()
     try:
         return args.func(args, config)

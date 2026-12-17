@@ -60,6 +60,47 @@ python -m beacon.cli preflight
 - lightharness `/health` 不可达：检查本机 60270 服务是否在跑（TeleAgent 启动）；URL 可经 `BEACON_HARNESS_URL` 覆盖。
 - hive 探针失败：检查 `hive_dir` 配置 / `hive/hive.py` 是否存在。
 
+### 1.4 值守凭据（Credential Manager，T-1018）
+
+**为什么会话 env 不够**：1.2 的 `setup_env.ps1` 只把令牌装进**当前 PowerShell
+会话**。计划任务 `BeaconNightly` 到点拉起的是**全新进程**，既没有那次
+`Invoke-Expression`，也不会继承你白天的窗口——明晚自动跑时 preflight 会因
+`token=缺失` 拒绝启动。凭据必须从「会话级」升级为「值守级」。
+
+解析优先级（`beacon/credential.py`，高 → 低）：
+
+| 优先级 | 来源 | 适用场景 |
+|---|---|---|
+| 1 | 进程环境变量 | 手工排障、一次性覆盖 |
+| 2 | **Windows 凭据管理器**（`beacon/lightmem_token`、`beacon/harness_token`，DPAPI 加密） | **值守级，推荐** |
+| 3 | 用户级环境变量（`HKCU\Environment`，只读 User scope） | 兼容旧装机方式 |
+
+一次性安装（交互输入，不回显、不落盘）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install_credentials.ps1 -Action Install
+powershell -ExecutionPolicy Bypass -File scripts\install_credentials.ps1 -Action Status
+powershell -ExecutionPolicy Bypass -File scripts\install_credentials.ps1 -Action Rotate   # 轮换
+powershell -ExecutionPolicy Bypass -File scripts\install_credentials.ps1 -Action Remove   # 吊销
+```
+
+`Status` 只输出「来源 + 长度」，例如：
+
+```
+灯台值守凭据（脱敏：只报来源与长度）
+  [OK  ] BEACON_LIGHTMEM_TOKEN       长度 40   来源 credential_manager
+  [OK  ] BEACON_HARNESS_TOKEN        长度 32   来源 credential_manager
+```
+
+运行时无需再手工 export：`beacon.cli` 启动即调用
+`credential.load_into_environ()`（进程 env → 凭据管理器 → 用户 env），
+preflight / harness_client / lightmem 客户端照旧只读环境变量。
+`python -m beacon.credential --status --json` 可随时查看脱敏来源；
+`--require` 缺失即退出码 1（计划任务 RunNow 用它做启动前自检并告警）。
+
+安全红线：令牌**绝不**写进 beacon 仓、`config/`、`reports/`、计划任务命令行
+或任务 XML；安装脚本只把 SecureString 交给 `CredWriteW`。
+
 ## 2. 人审队列闭环（`beacon approval`）
 
 草稿状态机：`auto_publish`（低风险自动通道，编排器自动判为 `approved`）/
@@ -110,9 +151,11 @@ powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Exp
 powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Unregister
 ```
 
-- 任务动作调用 `scheduler_setup.ps1 -Action RunNow`：先用 `setup_env.ps1 -AutoDetectHarnessPid`
-  在进程内装载凭据，再执行 `python -m beacon.cli run-night`，日志追加到
-  `reports/scheduler.log`；退出码非 0 时调用 `beacon.alert` 发告警。
+- 任务动作调用 `scheduler_setup.ps1 -Action RunNow`：先由 `setup_env.ps1 -AutoDetectHarnessPid`
+  做文件级兜底，再由 `beacon.credential` 从凭据管理器补齐（T-1018），然后执行
+  `python -m beacon.cli run-night`，日志追加到 `reports/scheduler.log`。
+  启动前 `credential.require` 失败会直接发 critical 告警并退出，不会带着空 token 跑一夜；
+  夜跑退出码非 0 时再调用 `beacon.alert` 发告警。
 - 任务 XML（`reports/scheduler_task.xml`）只含命令行与日程，不含任何 token。
 - 注册参数 `-PythonPath` 建议显式传系统 Python（如 `C:\Python314\python.exe`），
   避免指向临时运行时路径；`-At` 可改触发时间。

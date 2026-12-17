@@ -66,6 +66,15 @@ cd "$DATA_ROOT" || exit 1
 
 echo "[run_night] code=$CODE_ROOT data=$DATA_ROOT report=$REPORT_DIR"
 
+# 0) 值守凭据状态（T-1018）：只归档脱敏来源/长度，绝不写值。
+#    真正的取值由 `beacon.cli` 启动时的 credential.load_into_environ() 完成，
+#    所以这里只做证据留档；缺凭据时 preflight 会明确报错。
+"$PY" -m beacon.credential --status --json \
+  > "$REPORT_DIR/credentials.json" 2> "$REPORT_DIR/credentials.err" || true
+if [ -s "$REPORT_DIR/credentials.err" ]; then
+  cat "$REPORT_DIR/credentials.err" >&2
+fi
+
 # 1) 真服务连通性预检：未通过不启动夜跑
 PREFLIGHT_JSON="$REPORT_DIR/preflight.json"
 "$PY" -m beacon.cli preflight --root "$DATA_ROOT" --json \
