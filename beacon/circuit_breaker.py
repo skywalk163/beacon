@@ -262,3 +262,61 @@ class CircuitBreaker:
                           int(cfg.get("circuit_alert_threshold",
                                       DEFAULT_ALERT_THRESHOLD)))
         return cls(**kwargs)
+
+def main(argv: list[str] | None = None) -> int:
+    """熔断器 CLI：status / recover / snapshot（T-1020 恢复命令入口）。
+
+    用法：
+      python -m beacon.circuit_breaker status  [--state PATH] [--json]
+      python -m beacon.circuit_breaker recover --operator skywalk
+      python -m beacon.circuit_breaker snapshot [--state PATH]
+    """
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(
+        prog="beacon.circuit", description="灯台 Beacon · 熔断现场与人工恢复")
+    parser.add_argument("action", nargs="?", default="status",
+                        choices=("status", "recover", "snapshot"))
+    parser.add_argument("--state", default="state/circuit_breaker.json")
+    parser.add_argument("--log-file", default="beacon.log")
+    parser.add_argument("--operator", default="")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    breaker = CircuitBreaker(state_path=args.state, log_file=args.log_file)
+    if args.action == "recover":
+        if not str(args.operator or "").strip():
+            print("错误：recover 需要 --operator <人>", file=sys.stderr)
+            return 2
+        state = breaker.recover(operator=args.operator)
+        print(f"已恢复自动模式（operator={args.operator}，"
+              f"recovered_at={state.get('recovered_at')}）")
+        return 0
+    if args.action == "snapshot":
+        path = breaker.state.get("snapshot_path")
+        if not path:
+            print("当前没有熔断现场快照（未触发过熔断）")
+            return 1
+        print(str(path))
+        return 0
+    state = breaker.state
+    if args.json:
+        import json
+        print(json.dumps(state, ensure_ascii=False, indent=2))
+    else:
+        print(f"熔断：{'打开' if breaker.is_open else '关闭'}；"
+              f"自动模式：{'允许' if breaker.allow_auto() else '停止'}")
+        print(f"  连续失败 {state.get('consecutive_failures', 0)} / "
+              f"累计失败 {state.get('failures_total', 0)} / "
+              f"告警 {state.get('alerts', 0)}")
+        if breaker.is_open:
+            print(f"  触发时间：{state.get('tripped_at')}")
+            print(f"  触发原因：{state.get('trip_reason')}")
+            print(f"  现场快照：{state.get('snapshot_path')}")
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())

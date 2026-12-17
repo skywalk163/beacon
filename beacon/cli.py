@@ -14,7 +14,9 @@ import json
 import sys
 from pathlib import Path
 
+from . import alert as alert_mod
 from . import approval as approval_mod
+from . import circuit_breaker as cb_mod
 from . import config as cfg_mod
 from . import credential as credential_mod
 from . import goals as goals_mod
@@ -151,6 +153,42 @@ def cmd_approval(args: argparse.Namespace, config: dict) -> int:
     return 2
 
 
+def cmd_circuit(args: argparse.Namespace, config: dict) -> int:
+    """beacon circuit：熔断状态 / 现场快照 / 人工恢复（T-1020）。"""
+    root = Path(__file__).resolve().parent.parent
+    state_path = Path(args.state) if args.state \
+        else root / "state" / "circuit_breaker.json"
+    log_file = Path(args.log_file) if args.log_file else root / "beacon.log"
+    breaker = cb_mod.CircuitBreaker(state_path=state_path, log_file=log_file)
+    action = getattr(args, "circuit_action", "status")
+    if action == "recover":
+        if not str(args.operator or "").strip():
+            print("错误：recover 需要 --operator <人>", file=sys.stderr)
+            return 2
+        state = breaker.recover(operator=args.operator)
+        print(f"已恢复自动模式（operator={args.operator}，"
+              f"recovered_at={state.get('recovered_at')}）")
+        return 0
+    if action == "snapshot":
+        path = breaker.state.get("snapshot_path")
+        if not path:
+            print("当前没有熔断现场快照（未触发过熔断）")
+            return 1
+        print(str(path))
+        return 0
+    state = breaker.state
+    print(f"熔断：{'打开' if breaker.is_open else '关闭'}；"
+          f"自动模式：{'允许' if breaker.allow_auto() else '停止'}")
+    print(f"  连续失败 {state.get('consecutive_failures', 0)} / "
+          f"累计失败 {state.get('failures_total', 0)} / "
+          f"告警 {state.get('alerts', 0)}")
+    if breaker.is_open:
+        print(f"  触发时间：{state.get('tripped_at')}")
+        print(f"  触发原因：{state.get('trip_reason')}")
+        print(f"  现场快照：{state.get('snapshot_path')}")
+    return 0
+
+
 def cmd_preflight(args: argparse.Namespace, config: dict) -> int:
     """beacon preflight：五类真服务只读连通性预检。"""
     root = args.root or None
@@ -202,6 +240,25 @@ def cmd_run_night(args: argparse.Namespace, config: dict) -> int:
     except preflight_mod.PreflightError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
+    # T-1020：无人值守告警闭环——熔断立即 critical（附恢复命令），
+    # 夜跑未通过发 error（附现场快照与建议动作）；幂等键按天去重。
+    root_path = Path(root) if root else Path(__file__).resolve().parent.parent
+    circuit = dict(result.get("circuit") or {})
+    if circuit.get("open"):
+        circuit.setdefault("state_path",
+                           str(root_path / "state" / "circuit_breaker.json"))
+        alert_mod.alert_circuit_trip(
+            circuit, root=root_path,
+            alerts_path=root_path / "alerts.jsonl",
+            log_file=root_path / "beacon.log")
+    elif not result.get("ok"):
+        alert_mod.send_alert(
+            "error", "beacon run-night 未通过",
+            f"stop_reason={result.get('stop_reason') or 'unknown'}；"
+            f"errors={len(result.get('errors') or [])}",
+            kind="night", root=root_path,
+            alerts_path=root_path / "alerts.jsonl",
+            log_file=root_path / "beacon.log")
     if getattr(args, "json", False):
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     else:
@@ -255,6 +312,23 @@ def build_parser() -> argparse.ArgumentParser:
     ap_reject.add_argument("draft_id", help="草稿 id（D-0001）")
     ap_reject.add_argument("--by", default=None, help="审批人（默认当前用户）")
     ap_reject.set_defaults(func=cmd_approval)
+
+    p_circuit = sub.add_parser(
+        "circuit", help="熔断状态 / 现场快照 / 人工恢复")
+    c_sub = p_circuit.add_subparsers(dest="circuit_action", required=True)
+    c_status = c_sub.add_parser("status", help="查看熔断状态")
+    c_status.add_argument("--state", default="")
+    c_status.add_argument("--log-file", default="")
+    c_status.set_defaults(func=cmd_circuit)
+    c_recover = c_sub.add_parser("recover", help="人工恢复自动模式")
+    c_recover.add_argument("--operator", default="")
+    c_recover.add_argument("--state", default="")
+    c_recover.add_argument("--log-file", default="")
+    c_recover.set_defaults(func=cmd_circuit)
+    c_snapshot = c_sub.add_parser("snapshot", help="打印熔断现场快照路径")
+    c_snapshot.add_argument("--state", default="")
+    c_snapshot.add_argument("--log-file", default="")
+    c_snapshot.set_defaults(func=cmd_circuit)
 
     p_preflight = sub.add_parser(
         "preflight", help="真服务连通性预检（只探不写）")
