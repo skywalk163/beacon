@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+"""灯台 Beacon · 派活器。
+
+消费 drafts/ 已批准草稿（approval=approved）：
+1. 按 priority 与 depends_on 拓扑排序；
+2. 按 agents.csv 的 repos 字段匹配 agent（匹配不到进公共池，agent=None）；
+3. 调 hive task new 发布 + assign（认领竞争交给 git-as-queue 天然去重：
+   push 被拒 = 被抢，交看门狗处理，本模块只如实上报 lost）。
+"""
+from __future__ import annotations
+
+import csv
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+from . import goals as goals_mod
+from . import log as log_mod
+
+# 草稿 approval=approved 才进派活器（P0 人审口径）
+APPROVED = "approved"
+
+CARD_ID_RE = re.compile(r"已创建\s+(T-\d+)")
+
+
+def _as_list(value) -> list:
+    """草稿 frontmatter 读回的列表字段兼容：字符串 "[a, b]" → list。"""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("[") and text.endswith("]"):
+            return [p.strip() for p in text[1:-1].split(",") if p.strip()]
+        return [text] if text else []
+    return []
+
+
+class DispatchError(ValueError):
+    """派活失败（草稿非法 / agents 表缺失 / 发布被拒）。"""
+
+
+# ---------------------------------------------------------------------------
+# agents.csv（能力表：派活匹配用）
+# ---------------------------------------------------------------------------
+
+def load_agents(path: str | Path) -> list[dict]:
+    """解析 agents.csv：name,host,mode,repos（repos 分号分隔）。
+
+    缺文件返回空表（全部进公共池）。
+    """
+    path = Path(path)
+    if not path.exists():
+        return []
+    agents = []
+    with path.open(encoding="utf-8-sig", newline="") as fh:
+        for row in csv.DictReader(fh):
+            if not row.get("name"):
+                continue
+            repos = [r.strip() for r in
+                     str(row.get("repos", "")).replace(";", ",").split(",")
+                     if r.strip()]
+            agents.append({
+                "name": row["name"].strip(),
+                "host": str(row.get("host", "")).strip(),
+                "mode": str(row.get("mode", "manual")).strip(),
+                "repos": repos,
+            })
+    return agents
+
+
+def match_agent(draft: dict, agents: list[dict]) -> str | None:
+    """按草稿 repo 匹配 agents.csv repos 字段；匹配不到返回 None（公共池）。"""
+    repo = str(draft.get("repo", ""))
+    if not repo:
+        return None
+    for agent in agents:
+        if repo in agent["repos"]:
+            return agent["name"]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 草稿读取与拓扑排序
+# ---------------------------------------------------------------------------
+
+def load_approved_drafts(drafts_dir: str | Path) -> list[dict]:
+    """读 drafts/ 中 approval=approved 的草稿（按 id 排序）。"""
+    drafts_dir = Path(drafts_dir)
+    if not drafts_dir.exists():
+        return []
+    approved = []
+    for path in sorted(drafts_dir.glob("D-*.md")):
+        meta, _ = goals_mod.parse_frontmatter(
+            path.read_text(encoding="utf-8"))
+        if meta.get("id") and meta.get("approval") == APPROVED:
+            approved.append(meta)
+    return approved
+
+
+def topo_sort(drafts: list[dict]) -> list[dict]:
+    """按 priority（P1 优先）与 depends_on 拓扑排序（Kahn 算法）；成环抛错。"""
+    by_id = {d["id"]: d for d in drafts}
+    order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    indegree = {d["id"]: 0 for d in drafts}
+    children: dict[str, list[str]] = {d["id"]: [] for d in drafts}
+    for d in drafts:
+        for dep in _as_list(d.get("depends_on", [])):
+            if dep in by_id:
+                indegree[d["id"]] += 1
+                children[dep].append(d["id"])
+
+    def key(did: str):
+        d = by_id[did]
+        return (order.get(str(d.get("priority", "P2")), 9), str(did))
+
+    ready = sorted([did for did, n in indegree.items() if n == 0], key=key)
+    result = []
+    while ready:
+        did = ready.pop(0)
+        result.append(by_id[did])
+        for child in children[did]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                ready.append(child)
+        ready.sort(key=key)
+    if len(result) != len(drafts):
+        leftover = [d["id"] for d in drafts if d["id"] not in
+                    {r["id"] for r in result}]
+        raise DispatchError(f"依赖环：{leftover}")
+    return result
+
+
+# ---------------------------------------------------------------------------
+# hive 发布（唯一外部命令，可注入 runner 测试）
+# ---------------------------------------------------------------------------
+
+def _default_runner(cmd: list[str], cwd: str | Path,
+                    timeout: float = 120.0) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, cwd=str(cwd), capture_output=True,
+                          text=True, timeout=timeout,
+                          encoding="utf-8", errors="replace")
+
+
+def publish_card(draft: dict, hive_dir: str | Path,
+                 agent: str | None = None,
+                 runner=_default_runner) -> dict:
+    """调 hive task new 发布一张草稿，assign 给匹配到的 agent。
+
+    返回 {"id": T-XXXX, "agent": ..., "status": published|lost|failed}。
+    push 被拒（被抢）→ status=lost，交给看门狗，不算失败。
+    """
+    cmd = [
+        sys.executable, "hive.py", "--dir", str(hive_dir), "task", "new",
+        "--project", "beacon",
+        "--repo", str(draft.get("repo", "beacon")),
+        "--series", str(draft.get("series", "")),
+        "--title", str(draft["title"]),
+        "--verify", str(draft["verify"]),
+    ]
+    for dep in _as_list(draft.get("depends_on", [])):
+        cmd += ["--depends", dep]
+    for path in draft.get("paths", []):
+        cmd += ["--paths", path]
+    for need in draft.get("needs", []):
+        cmd += ["--needs", need]
+    body_path = _write_body(draft)
+    cmd += ["--body-file", str(body_path)]
+    try:
+        result = runner(cmd, cwd=hive_dir)
+    except Exception as exc:  # noqa: BLE001
+        raise DispatchError(f"hive task new 调用异常：{exc}") from exc
+    out = (result.stdout or "") + "\n" + (result.stderr or "")
+    m = CARD_ID_RE.search(out)
+    if not m:
+        if "被拒" in out or "reject" in out.lower() or result.returncode != 0:
+            # push 被拒 = 被别的 agent 抢走（git-as-queue 天然去重）
+            log_mod.audit("beacon.log", "dispatch.lost",
+                         draft_id=draft.get("id"), reason=out[-200:])
+            return {"id": None, "agent": agent,
+                    "status": "lost", "detail": out[-200:]}
+        raise DispatchError(f"hive task new 失败：{out[-300:]}")
+    card_id = m.group(1)
+    if agent:
+        runner([sys.executable, "hive.py", "--dir", str(hive_dir),
+               "task", "assign", card_id, "--agent", agent],
+              cwd=hive_dir)
+    log_mod.audit("beacon.log", "dispatch.publish",
+                  draft_id=draft.get("id"), card_id=card_id, agent=agent)
+    return {"id": card_id, "agent": agent, "status": "published"}
+
+
+def _write_body(draft: dict) -> Path:
+    """把草稿正文落成 body 文件（hive task new --body-file）。"""
+    import tempfile
+    text = (f"---\nid: {draft['id']}\ngoal_id: {draft.get('goal_id', '')}\n"
+            f"title: {draft['title']}\nrisk: {draft.get('risk', '')}\n"
+            f"approval: {draft.get('approval', '')}\n---\n"
+            + str(draft.get("body", "")))
+    fd, name = tempfile.mkstemp(suffix=".md", prefix="beacon-draft-")
+    os.close(fd)
+    path = Path(name)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# 派活全链路
+# ---------------------------------------------------------------------------
+
+def dispatch(drafts_dir: str | Path, hive_dir: str | Path,
+             agents_csv: str | Path = "config/agents.csv",
+             runner=_default_runner) -> list[dict]:
+    """读已批准草稿 → 拓扑排序 → 匹配 agent → 发布。返回发布结果列表。"""
+    agents = load_agents(agents_csv)
+    drafts = topo_sort(load_approved_drafts(drafts_dir))
+    results = []
+    for draft in drafts:
+        agent = match_agent(draft, agents)
+        results.append(publish_card(draft, hive_dir, agent=agent,
+                                    runner=runner))
+    return results
