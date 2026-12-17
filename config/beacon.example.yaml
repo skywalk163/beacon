@@ -25,6 +25,18 @@ agents_csv: config/agents.csv
 # hive 协调仓目录（空 = 用 hive CLI 默认发现）
 hive_dir: ""
 
+# lightharness 直连（T-0966）
+# URL 不再内置 8787（那是 hiveteam 看板端口）；必须显式配置或经
+# BEACON_HARNESS_URL 注入，缺失时 harness_client 明确报错、preflight 会提示。
+# 真 lightharness 在自适应端口（如 60270），通过 /health 探活。
+harness_url: ""
+# 模型不硬编码不可用值（旧默认 light 在真服务返回 500）。
+# 可用模型从 lightharness 模型清单获取（例如 buddy/hy4flash-free），
+# 也可经环境变量 BEACON_HARNESS_MODEL 注入；未配置时 chat() 明确报错。
+harness_model: ""
+# 请求超时（秒），可经环境变量 BEACON_HARNESS_TIMEOUT 覆盖
+harness_timeout: 30
+
 # 看门狗参数
 lease_minutes: 120
 max_retries: 3
