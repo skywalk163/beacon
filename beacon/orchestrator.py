@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 
 from . import auto_decompose as auto_dec_mod
+from . import circuit_breaker as cb_mod
 from . import closer as closer_mod
 from . import config as cfg_mod
 from . import decomposer as dec_mod
@@ -197,11 +198,16 @@ def _decompose_goal(goal: dict, *, harness, context_provider,
 
 def _watchdog_stage(hive_dir: str | Path, rules: dict, *,
                     runner, log_file: Path, dry_run: bool,
-                    now=None) -> dict:
-    """看门狗一轮：fetch_status → evaluate →（非 dry-run 才写审计日志）。"""
+                    now=None, auto_allowed=None) -> dict:
+    """看门狗一轮：fetch_status → evaluate →（非 dry-run 才写审计日志）。
+
+    auto_allowed: 可调用对象；返回 False（熔断打开）时 gc/重排动作被拦截，
+    只记录 actions 供观测，不落自动动作审计。
+    """
     cards = wd_mod.fetch_status(hive_dir, runner=runner)
     actions: list[dict] = []
     by_reason: dict[str, int] = {}
+    blocked: list[dict] = []
     for card in cards:
         verdict = wd_mod.evaluate(card, rules, now=now)
         if verdict["action"] == wd_mod.ACT_OK:
@@ -209,6 +215,12 @@ def _watchdog_stage(hive_dir: str | Path, rules: dict, *,
         actions.append(verdict)
         key = verdict["reason"] or "other"
         by_reason[key] = by_reason.get(key, 0) + 1
+        allowed = True if auto_allowed is None else bool(auto_allowed())
+        if (not allowed
+                and verdict["action"] in (wd_mod.ACT_GC, wd_mod.ACT_REQUEUE,
+                                          wd_mod.ACT_RELEASE)):
+            blocked.append(verdict)
+            continue
         if not dry_run:
             log_mod.audit(log_file, "watchdog." + verdict["reason"],
                           card=verdict["card"],
@@ -225,12 +237,13 @@ def _watchdog_stage(hive_dir: str | Path, rules: dict, *,
         "actions": actions,
         "summary": {
             "total": len(cards),
-            "acted": len(actions),
+            "acted": len(actions) - len(blocked),
             "by_reason": by_reason,
         },
         "cards_total": len(cards),
         "in_flight": in_flight,
         "read_only": bool(dry_run),
+        "circuit_blocked": blocked,
     }
 
 
@@ -247,7 +260,8 @@ def run_once(config: dict | None = None, *,
              context_provider=None,
              preflight: dict | None = None,
              state_path: str | Path | None = None,
-             now=None) -> dict:
+             now=None,
+             circuit_breaker=None) -> dict:
     """跑一轮完整编排；dry_run=True 时只读、零写副作用。"""
     root_path = Path(root) if root else Path(__file__).resolve().parent.parent
     config = _merge_config(config)
@@ -263,6 +277,13 @@ def run_once(config: dict | None = None, *,
         root_path, config.get("agents_csv", "config/agents.csv"))
     rules_path = _resolve_config_file(
         root_path, config.get("risk_rules", "config/risk_rules.yaml"))
+
+    # 熔断器（T-0969）：文件持久化在 state/circuit_breaker.json，跨轮/重启有效
+    if circuit_breaker is None:
+        circuit_state_path = root_path / "state" / "circuit_breaker.json"
+        circuit_breaker = cb_mod.CircuitBreaker.from_config(
+            config, state_path=circuit_state_path, log_file=log_file,
+            snapshot_dir=circuit_state_path.parent)
 
     hive_dir_raw = str(config.get("hive_dir") or "").strip()
     if hive_dir_raw:
@@ -311,6 +332,11 @@ def run_once(config: dict | None = None, *,
                               error=str(exc)[:200], **extra)
             except OSError:
                 pass
+            try:
+                circuit_breaker.record_failure(
+                    f"{stage}: {str(exc)[:160]}")
+            except Exception:  # noqa: BLE001 —— 熔断记账失败不覆盖原错误
+                pass
 
     active_goals = goals_mod.list_goals(goals_dir, status="active")
 
@@ -353,6 +379,8 @@ def run_once(config: dict | None = None, *,
     if not auto_enabled:
         approve_info = {"skipped": True,
                         "reason": "auto_decompose_disabled"}
+    elif not circuit_breaker.allow_auto():
+        approve_info = {"skipped": True, "reason": "circuit_open"}
     else:
         try:
             # dry-run 用 apply=False：只读判定，不改草稿、不写审计
@@ -391,6 +419,10 @@ def run_once(config: dict | None = None, *,
                 "repo": str(draft.get("repo", "")),
             })
             continue
+        # 自动动作前查熔断：熔断打开时禁止派活（publish）
+        if not circuit_breaker.allow_auto():
+            dispatch_info.setdefault("circuit_blocked", []).append(draft_id)
+            continue
         try:
             published = disp_mod.publish_card(
                 draft, hive_dir=hive_dir, agent=agent, runner=hive_runner)
@@ -418,7 +450,16 @@ def run_once(config: dict | None = None, *,
     try:
         watchdog_info = _watchdog_stage(
             hive_dir, rules, runner=hive_runner, log_file=log_file,
-            dry_run=dry_run, now=now)
+            dry_run=dry_run, now=now,
+            auto_allowed=circuit_breaker.allow_auto)
+        if not dry_run:
+            for action in watchdog_info.get("actions", []):
+                try:
+                    circuit_breaker.record_alert(
+                        f"watchdog {action.get('card')}: "
+                        f"{action.get('reason')}")
+                except Exception:  # noqa: BLE001
+                    pass
     except Exception as exc:  # noqa: BLE001
         watchdog_info = {"actions": [], "summary": {
             "total": 0, "acted": 0, "by_reason": {}},
@@ -444,6 +485,9 @@ def run_once(config: dict | None = None, *,
                 "card_id": card_id,
                 "goal_id": str((result or {}).get("goal_id", "")),
             })
+    elif new_cards and not circuit_breaker.allow_auto():
+        # 自动动作前查熔断：熔断打开时禁止收口（close / lightmem 沉淀）
+        closer_info["circuit_blocked"] = list(new_cards)
     elif new_cards:
         try:
             closed = closer_mod.collect_close(
@@ -472,9 +516,18 @@ def run_once(config: dict | None = None, *,
         if not dry_run else f"{c.get('card_id')} 待收口（dry-run 计划）"
         for c in closed_for_stats
     ]
+    circuit_state = circuit_breaker.state
+    auto_stopped = not circuit_breaker.allow_auto()
     suggestions = [
         f"看门狗动作 {len(watchdog_info.get('actions', []))} 条",
     ]
+    if auto_stopped:
+        snapshot_path = circuit_state.get("snapshot_path") or ""
+        suggestions.append(
+            "自动模式已停：熔断已触发（"
+            f"{circuit_state.get('trip_reason') or '未知原因'}），"
+            "需人工 recover(operator) 后恢复"
+            + (f"；现场快照 {snapshot_path}" if snapshot_path else ""))
     if dry_run:
         report_info = {
             "path": str(report_path),
@@ -515,6 +568,17 @@ def run_once(config: dict | None = None, *,
         "report": report_info,
         "stats": stats,
         "errors": errors,
+        "circuit": {
+            "open": bool(circuit_breaker.is_open),
+            "allow_auto": bool(circuit_breaker.allow_auto()),
+            "auto_mode": bool(circuit_state.get("auto_mode", True)),
+            "tripped_at": circuit_state.get("tripped_at"),
+            "trip_reason": circuit_state.get("trip_reason"),
+            "snapshot_path": circuit_state.get("snapshot_path"),
+            "consecutive_failures": circuit_state.get(
+                "consecutive_failures", 0),
+            "alerts": circuit_state.get("alerts", 0),
+        },
         # 便捷字段
         "decomposed": decompose_info["decomposed"],
         "published": dispatch_info["published"],
@@ -542,7 +606,8 @@ def run_night(config: dict | None = None, *,
               poster=None,
               context_provider=None,
               preflight_check=None,
-              state_path: str | Path | None = None) -> dict:
+              state_path: str | Path | None = None,
+              circuit_breaker=None) -> dict:
     """夜跑入口：预检 → 循环 run_once → 收口后出日报。
 
     dry_run=True 时只跑一轮只读演练（不推进状态、不写任何业务数据）。
@@ -577,7 +642,7 @@ def run_night(config: dict | None = None, *,
     common = dict(
         root=root_path, harness=harness, hive_runner=hive_runner,
         poster=poster, context_provider=context_provider,
-        state_path=state_path)
+        state_path=state_path, circuit_breaker=circuit_breaker)
 
     if dry_run:
         one = run_once(config, dry_run=True, preflight=preflight_report,
@@ -613,6 +678,11 @@ def run_night(config: dict | None = None, *,
         all_published.extend(one.get("published", []))
         all_closed.extend(one.get("closed", []))
         all_errors.extend(one.get("errors", []))
+
+        # 熔断触发：夜跑立即停摆（需人工 recover 才能恢复自动模式）
+        if not (one.get("circuit") or {}).get("allow_auto", True):
+            stop_reason = "circuit_open"
+            break
 
         if len(goals_mod.list_goals(goals_dir, status="active")) == 0:
             stop_reason = "goals_done"

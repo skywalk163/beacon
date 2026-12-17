@@ -8,11 +8,20 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from beacon import circuit_breaker as cb_mod  # noqa: E402
 from beacon import cli  # noqa: E402
 from beacon import goals as goals_mod  # noqa: E402
 from beacon import orchestrator as orch  # noqa: E402
 from beacon import preflight  # noqa: E402
 from beacon import report as report_mod  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _lightmem_env(monkeypatch):
+    """T-0967 起 closer 要求 lightmem 三环境变量（缺失显式报错）。"""
+    monkeypatch.setenv("BEACON_LIGHTMEM_TENANT", "tenant-test")
+    monkeypatch.setenv("BEACON_LIGHTMEM_USER", "user-test")
+    monkeypatch.setenv("BEACON_LIGHTMEM_TOKEN", "tok-test-secret")
 
 
 class _Completed:
@@ -684,3 +693,159 @@ def test_format_run_result_is_human_readable():
     assert "D-0001" in text
     assert "T-1" in text
     assert "未写（dry-run）" in text
+
+# -- T-0969：主循环接熔断 + 夜跑门禁加固 -------------------------------------
+
+def _trip_breaker(root: Path, n: int = 3):
+    cb = cb_mod.CircuitBreaker(
+        state_path=root / "state" / "circuit_breaker.json",
+        log_file=root / "beacon.log",
+        snapshot_dir=root / "state")
+    for i in range(n):
+        cb.record_failure(f"test-fail-{i + 1}", now="2026-12-17T02:0%d:00+08:00" % i)
+    return cb
+
+
+def _write_approved_draft(root: Path, draft_id="D-0001"):
+    drafts = root / "drafts"
+    drafts.mkdir(parents=True, exist_ok=True)
+    (drafts / f"{draft_id}-卡片.md").write_text(
+        f"---\nid: {draft_id}\ngoal_id: G-0001\ntitle: 文档卡\n"
+        "repo: beacon\npriority: P1\nneeds: [code]\n"
+        "verify: python -m pytest -q tests/test_goals.py\n"
+        "depends_on: []\npaths: [docs/a.md]\nrisk: low\n"
+        "approval: approved\n---\n示例\n", encoding="utf-8")
+
+
+def test_circuit_open_blocks_publish_watchdog_gc_and_close(
+        tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path
+    _setup_goal(root)
+    _setup_agents(root)
+    _write_approved_draft(root)
+    _result_file(root / "results", "T-9501")
+    cb = _trip_breaker(root)
+    assert cb.is_open and not cb.allow_auto()
+    # 一张租约超时卡（看门狗会判 requeue/gc）应被熔断拦截
+    hive = _FakeHive(root, pre_cards=[
+        {"id": "T-9002", "state": "claimed",
+         "claimed_at": "2026-12-16T00:00:00+08:00",
+         "lease_until": "2026-12-16T01:00:00+08:00"},
+    ])
+    result = orch.run_once({"hive_dir": str(root / "hive")}, root=root,
+                           harness=_NoCallHarness(), hive_runner=hive,
+                           poster=_NoCallPoster(),
+                           context_provider=lambda goal: {},
+                           circuit_breaker=cb)
+    assert result["circuit"]["open"] is True
+    assert result["circuit"]["allow_auto"] is False
+    # 派活被拦截：不调用 hive task new
+    assert result["dispatch"]["published"] == []
+    assert result["dispatch"]["circuit_blocked"] == ["D-0001"]
+    assert not any("new" in c["cmd"] for c in hive.calls)
+    # 收口被拦截：不 close、不写 lightmem
+    assert result["closer"]["closed"] == []
+    assert result["closer"]["circuit_blocked"] == ["T-9501"]
+    assert not any("close" in c["cmd"] for c in hive.calls)
+    # 看门狗 gc/重排动作被拦截（只观测不落自动动作）
+    assert result["watchdog"]["circuit_blocked"]
+    assert result["watchdog"]["summary"]["acted"] == 0
+    # 日报注明自动模式已停
+    text = Path(result["report"]["path"]).read_text(encoding="utf-8")
+    assert "自动模式已停" in text
+    assert result["circuit"]["snapshot_path"]
+
+
+def test_failure_counts_accumulate_until_circuit_trips(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path
+    _setup_goal(root)
+    _setup_agents(root)
+    harness = _FakeHarness([], fail=True)
+    hive = _FakeHive(root)
+    poster = _FakePoster()
+
+    r1 = orch.run_once({"hive_dir": str(root / "hive")}, root=root,
+                       harness=harness, hive_runner=hive, poster=poster,
+                       context_provider=lambda goal: {})
+    assert r1["circuit"]["consecutive_failures"] == 1
+    assert r1["circuit"]["open"] is False
+    r2 = orch.run_once({"hive_dir": str(root / "hive")}, root=root,
+                       harness=harness, hive_runner=hive, poster=poster,
+                       context_provider=lambda goal: {})
+    assert r2["circuit"]["consecutive_failures"] == 2
+    assert r2["circuit"]["open"] is False
+    r3 = orch.run_once({"hive_dir": str(root / "hive")}, root=root,
+                       harness=harness, hive_runner=hive, poster=poster,
+                       context_provider=lambda goal: {})
+    assert r3["circuit"]["consecutive_failures"] == 3
+    assert r3["circuit"]["open"] is True
+    assert r3["circuit"]["allow_auto"] is False
+    state = json.loads(
+        (root / "state" / "circuit_breaker.json").read_text(encoding="utf-8"))
+    assert state["open"] is True and state["auto_mode"] is False
+    assert state["consecutive_failures"] == 3
+    assert state["snapshot_path"]
+
+
+def test_night_run_stops_immediately_when_circuit_trips(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path
+    _setup_goal(root)
+    _setup_agents(root)
+    result = orch.run_night(
+        {"hive_dir": str(root / "hive"), "circuit_fail_threshold": 1},
+        root=root, max_iterations=5, interval_seconds=0.01,
+        sleep=lambda s: None, harness=_FakeHarness([], fail=True),
+        hive_runner=_FakeHive(root), poster=_FakePoster(),
+        context_provider=lambda goal: {}, preflight_check=_ok_preflight)
+    assert result["iterations"] == 1
+    assert result["stop_reason"] == "circuit_open"
+    run0 = result["runs"][0]
+    assert run0["circuit"]["open"] is True
+    # 现场快照落盘（复用 circuit_breaker._write_snapshot）
+    snapshot = Path(run0["circuit"]["snapshot_path"])
+    assert snapshot.exists()
+    snap = json.loads(snapshot.read_text(encoding="utf-8"))
+    assert snap["reason"] and "thresholds" in snap
+    # 日报注明「自动模式已停」
+    daily = (root / "reports" / "daily.md").read_text(encoding="utf-8")
+    assert "自动模式已停" in daily
+
+
+def test_manual_recover_then_continue_after_circuit_trip(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path
+    _setup_goal(root)
+    _setup_agents(root)
+    # 1) 熔断触发 → 夜跑停摆
+    tripped = orch.run_night(
+        {"hive_dir": str(root / "hive"), "circuit_fail_threshold": 1},
+        root=root, max_iterations=3, interval_seconds=0.01,
+        sleep=lambda s: None, harness=_FakeHarness([], fail=True),
+        hive_runner=_FakeHive(root), poster=_FakePoster(),
+        context_provider=lambda goal: {}, preflight_check=_ok_preflight)
+    assert tripped["stop_reason"] == "circuit_open"
+    cb = cb_mod.CircuitBreaker(
+        state_path=root / "state" / "circuit_breaker.json",
+        log_file=root / "beacon.log", snapshot_dir=root / "state")
+    assert not cb.allow_auto()
+    # 2) 人工恢复（需 operator）
+    cb.recover("ops-human")
+    assert cb.allow_auto()
+    assert cb.state["recovered_by"] == "ops-human"
+    # 3) 恢复后继续夜跑：正常发卡→收口
+    events: list[str] = []
+    good_hive = _FakeHive(root, events=events, finish_after_lists=2)
+    continued = orch.run_night(
+        {"hive_dir": str(root / "hive")}, root=root,
+        max_iterations=4, interval_seconds=0.01, sleep=lambda s: None,
+        harness=_FakeHarness(_plan_two_low_risk(), events=events),
+        hive_runner=good_hive, poster=_FakePoster(events=events),
+        context_provider=lambda goal: {}, preflight_check=_ok_preflight)
+    assert continued["ok"] is True
+    assert continued["stop_reason"] == "goals_done"
+    assert len(continued["published"]) == 2
+    assert len(continued["closed"]) == 2
+    assert continued["runs"][0]["circuit"]["allow_auto"] is True
