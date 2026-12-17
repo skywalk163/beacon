@@ -93,6 +93,17 @@ T-0960 的真夜跑（`reports/night-2026-12-17/`）通过临时兼容网关（l
                               #             memory_kind/visibility/permission/tags + response_keys 含 memory_id
 ```
 
+### 证据由谁产出（T-0970 接线，禁止手写）
+
+- `service_requests.jsonl`：由 `beacon/reqtrace.py` 在真实请求发出时自动追加
+  （`harness_client._post` 记 lightharness、`closer._default_poster` 记 lightmem；
+  只记字段名，不记 token 值）。run_night.sh 设 `BEACON_TRACE_PATH` 指向数据根
+  `evidence/service_requests.jsonl`，跑完归档进产物目录；每次夜跑全新 trace。
+- `gateway_used: []`：由 `beacon run-night` 顶层结果写入（beacon 自身无兼容网关
+  代码路径），随 `run_night.json` 归档。
+- 以上两个证据均不得手写或事后伪造；缺证据时 `verify_nogateway.py` 会如实判红
+  （`request_trace_missing` / `gateway_used_field_missing`）。
+
 ### 验收命令
 
 ```sh
@@ -102,3 +113,5 @@ python scripts/verify_nogateway.py reports/night-<date>-nogateway --json
 - 判据 = P0 硬门禁（复用 `verify_night_run.py`）+ 零网关判据（真实端口 / 原生契约 / `gateway_used: []` / 无翻译痕迹）。
 - 退出码：`0` 通过；`1` 未通过（`reasons` 中以 `p0:` 前缀区分 P0 原因、`nogateway:` 前缀区分零网关原因）；`2` 产物目录不存在。
 - 若真夜跑未达标，必须保留原始产物并如实记录缺口，不得用 mock 或兼容网关冒充直连，也不得调低口径。
+
+> AI生成

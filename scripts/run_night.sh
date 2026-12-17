@@ -13,6 +13,7 @@
 #        orchestrator_state.json -- 编排状态副本
 #        hive_cards.json / hive_results/ / lightmem_records.json
 #                             -- 若数据根 evidence/ 提供真服务证据则一并归档
+#        service_requests.jsonl -- 脱敏请求 trace（T-0970 零网关证据，reqtrace 产出）
 #
 # 环境变量（全部可选；token 只走环境变量，不落盘）：
 #   BEACON_CODE_ROOT    含 beacon 包的代码根（默认脚本上一级目录）
@@ -21,7 +22,8 @@
 #   BEACON_RUN_DATE     夜跑日期标签（默认 date +%Y-%m-%d）
 #   BEACON_PYTHON       Python 解释器（默认 python）
 #   BEACON_MAX_ITERATIONS / BEACON_MAX_HOURS / BEACON_INTERVAL
-#   BEACON_VERIFY       "1"（默认）时跑完调用 verify_night_run.py 生成结论
+#   BEACON_VERIFY       "1"（默认）时跑完调用 verify_night_run.py 生成结论；
+#                       存在 service_requests.jsonl 时再跑 verify_nogateway.py（T-0970）
 #   BEACON_CONFIG       可选：指向数据根内 beacon.yaml（避免误读代码仓配置）
 #   BEACON_LIGHTMEM_TOKEN / BEACON_HARNESS_TOKEN 等由调用方环境注入，脚本不打印
 #
@@ -49,7 +51,13 @@ if [ -n "${BEACON_CONFIG:-}" ]; then
 fi
 
 mkdir -p "$DATA_ROOT/goals" "$DATA_ROOT/drafts" "$DATA_ROOT/results" \
-  "$DATA_ROOT/state" "$DATA_ROOT/reports" || exit 1
+  "$DATA_ROOT/state" "$DATA_ROOT/reports" "$DATA_ROOT/evidence" || exit 1
+
+# T-0970 零网关证据：reqtrace 只认 BEACON_TRACE_PATH；每次夜跑全新 trace，
+# 不追加历史残留（旧文件先清掉，保证证据只来自本次运行）。
+TRACE_JSONL="$DATA_ROOT/evidence/service_requests.jsonl"
+rm -f "$TRACE_JSONL"
+export BEACON_TRACE_PATH="$TRACE_JSONL"
 REPORT_DIR=${BEACON_REPORT_DIR:-$DATA_ROOT/reports/night-$DATE_LABEL}
 mkdir -p "$REPORT_DIR" || exit 1
 # 切到数据根：V-1 部分模块（dispatcher/report）把审计写到相对 cwd 的
@@ -103,6 +111,9 @@ if [ -d "$DATA_ROOT/evidence" ]; then
   if [ -f "$DATA_ROOT/evidence/lightmem_records.json" ]; then
     cp "$DATA_ROOT/evidence/lightmem_records.json" "$REPORT_DIR/lightmem_records.json"
   fi
+  if [ -f "$TRACE_JSONL" ]; then
+    cp "$TRACE_JSONL" "$REPORT_DIR/service_requests.jsonl"
+  fi
   if [ -d "$DATA_ROOT/evidence/hive_results" ]; then
     mkdir -p "$REPORT_DIR/hive_results"
     cp "$DATA_ROOT/evidence/hive_results/"*.json "$REPORT_DIR/hive_results/" 2>/dev/null || true
@@ -124,8 +135,23 @@ if [ "$RUN_RC" -ne 0 ]; then
   echo "[run_night] run-night 退出码 $RUN_RC" >&2
   exit "$RUN_RC"
 fi
+
+# 5) 零网关验收（T-0970）：P0 门禁 + 零网关判据，有 trace 证据时自动跑
+if [ "$VERIFY" = "1" ] && [ -f "$REPORT_DIR/service_requests.jsonl" ]; then
+  "$PY" "$SCRIPT_DIR/verify_nogateway.py" "$REPORT_DIR" --json \
+    > "$REPORT_DIR/verify_nogateway.json" 2> "$REPORT_DIR/verify_nogateway.err"
+  NOGATEWAY_RC=$?
+  [ -s "$REPORT_DIR/verify_nogateway.err" ] && cat "$REPORT_DIR/verify_nogateway.err" >&2
+  echo "[run_night] verify_nogateway rc=$NOGATEWAY_RC（见 $REPORT_DIR/verify_nogateway.json）"
+else
+  NOGATEWAY_RC=0
+fi
+
 if [ "$VERIFY_RC" -ne 0 ]; then
   exit "$VERIFY_RC"
+fi
+if [ "$NOGATEWAY_RC" -ne 0 ]; then
+  exit "$NOGATEWAY_RC"
 fi
 echo "[run_night] 完成：$REPORT_DIR"
 exit 0

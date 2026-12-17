@@ -18,6 +18,7 @@ from pathlib import Path
 
 from . import goals as goals_mod
 from . import log as log_mod
+from . import reqtrace
 
 LIGHTMEM_DEFAULT = "http://192.168.0.88:18443"
 
@@ -66,16 +67,22 @@ def list_landed(results_dir: str | Path) -> list[str]:
 
 def _default_poster(url: str, payload: dict, token: str = "",
                     timeout: float = 10.0) -> dict:
+    headers = {"Content-Type": "application/json; charset=utf-8",
+               "Accept": "application/json"}
     req = urllib.request.Request(
         url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json; charset=utf-8",
-                 "Accept": "application/json"}, method="POST")
+        headers=headers, method="POST")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+        headers = dict(headers)
+        headers["Authorization"] = "Bearer ***"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout) as resp:
         raw = resp.read()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    # 零网关证据：只记真实请求的字段名，不记 token 值与业务内容
+    reqtrace.record("lightmem", url, headers, payload, data)
+    return data
 
 
 def _http_status(exc: BaseException) -> int | None:

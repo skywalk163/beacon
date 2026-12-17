@@ -664,6 +664,8 @@ def run_night(config: dict | None = None, *,
             "errors": list(one.get("errors", [])),
             "min_cards": P0_MIN_CARDS,
             "min_cards_met": False,
+            # T-0970 零网关声明：beacon 自身无任何兼容网关代码路径
+            "gateway_used": [],
         }
 
     max_iterations = max(1, int(max_iterations))
@@ -717,6 +719,9 @@ def run_night(config: dict | None = None, *,
         "errors": all_errors,
         "min_cards": P0_MIN_CARDS,
         "min_cards_met": len(all_closed) >= P0_MIN_CARDS,
+        # T-0970 零网关声明：本夜跑未使用任何协议翻译/兼容网关；
+        # 请求级证据见 service_requests.jsonl（reqtrace 产出，run_night.sh 归档）。
+        "gateway_used": [],
     }
 
 

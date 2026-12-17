@@ -29,6 +29,8 @@ import re
 import urllib.error
 import urllib.request
 
+from . import reqtrace
+
 DEFAULT_TIMEOUT = 30.0
 AUTH_HEADER_X = "X-Auth-Token"
 AUTH_SCHEME_X = "x-auth-token"
@@ -191,6 +193,8 @@ class HarnessClient:
                     raise HarnessError(
                         f"{path} 响应结构异常：{result!r:.200}",
                         code="bad_response")
+                reqtrace.record("lightharness", url, headers, payload,
+                                result)
                 return result
             except HarnessError:
                 raise
@@ -213,7 +217,9 @@ class HarnessClient:
                 opener = urllib.request.build_opener(
                     urllib.request.ProxyHandler({}))
             with opener.open(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                data = json.loads(resp.read().decode("utf-8"))
+            reqtrace.record("lightharness", url, headers, payload, data)
+            return data
         except urllib.error.HTTPError as exc:
             raise HarnessError(
                 f"{path} HTTP {exc.code}: {exc.read()[:200]!r}",

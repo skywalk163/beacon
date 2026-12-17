@@ -163,11 +163,16 @@ def run_p0_e2e(root: Path, plan: list[dict],
     fake_hive.claim_all()
     fake_hive.finish_all(results_dir, goal["id"])
     # 6) 收口（零人工：close + lightmem + 目标状态）
+    # T-0967 起 persist_memory 强制要求 lightmem 环境变量（缺失明确报错）；
+    # e2e 全链路用 fake poster，环境变量仅注入测试值供前置校验通过。
     mem_capture: list[dict] = []
     closed = closer_mod.collect_close(
         results_dir, goals_dir, hive_dir="",
         poster=fake_poster(mem_capture),
-        log_file=root / "beacon.log")
+        log_file=root / "beacon.log",
+        env={"BEACON_LIGHTMEM_TENANT": "beacon",
+             "BEACON_LIGHTMEM_USER": "skywalk",
+             "BEACON_LIGHTMEM_TOKEN": "e2e-fake-token"})
     # 7) 晨报（零人工：文件输出）
     stats = report_mod.build_stats(closed)
     report_path = report_mod.write_daily(
