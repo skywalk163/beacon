@@ -102,6 +102,17 @@
 
 进度已存入光明记忆：event 001a287795f2… / goal 001a28779bae… / procedure 001a2877a1bb…、001a2877a736…。
 
+**V9 收官实证（全部 land + Windows 真机验证）**：6 张硬卡 + 2 张真机假红修复卡全绿：
+- T-1048（连续3夜验收器+断网演练）、T-1049（成本账本真接入）、T-1050（飞书/企微告警真送达
+  到达率6/6）、T-1051（hiveteam SSE 真订阅，真看板是 hiveteam.quye.com 而非本地8787）、
+  T-1052（分解质量：误拆率 40%→0%），T-1053（安全审计五条治理自证）；
+- T-1058（修 streak_live 测试在 Windows GBK 下的假红：UTF-8 解码 + 真产物白名单）、
+  T-1059（修安全扫描把 git SHA/lease_id 误判为密钥：JSON key 上下文 + hex 形态双判定）。
+- Windows 真机复核：`test_streak_live + test_dashboard_live` 34 passed、
+  `security_scan.py` 零非白名单泄露 exit=0、`test_security_audit` 11 passed。
+- 经验：agent 在 macOS/Linux 干净环境 verify 全绿的东西，到 Windows 真机（GBK 控制台 + 真夜跑产物）
+  会暴露环境耦合缺陷——V9 用两张修复卡把这类假红焊死，验收门槛再次抬升。
+
 ## 二、实施阶段（会话数口径）
 
 | 阶段 | 会话数 | 内容 | 验收 |
