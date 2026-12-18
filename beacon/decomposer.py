@@ -13,9 +13,11 @@ P0 保守口径：不放开全自动发布——auto_publish 的草稿也只是�
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from . import goals as goals_mod
@@ -88,7 +90,190 @@ def load_risk_rules(path: str | Path | None = None) -> dict:
     if not rules["low"] and meta.get("low_risk_patterns"):
         rules["low"] = [p.strip() for p in
                         str(meta["low_risk_patterns"]).split(",") if p]
+    rules["rules_path"] = str(path)
+    # T-1061：规则表加载时就把「分解质量 prompt」接到真 HarnessClient 上
+    # （默认开；BEACON_DECOMPOSE_QUALITY=0 可回到旧 prompt 行为）。
+    install_quality_decompose_hook()
     return rules
+
+
+# ---------------------------------------------------------------------------
+# T-1061 分解质量接线：新 prompt + validate_paths/evaluate_plan_quality
+# ---------------------------------------------------------------------------
+
+def quality_enabled() -> bool:
+    """分解质量接线开关：默认开；BEACON_DECOMPOSE_QUALITY=0/false/no/off 回旧版。"""
+    raw = str(os.environ.get("BEACON_DECOMPOSE_QUALITY", "1")).strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _repo_default_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_rules_path(rules_path=None) -> Path | None:
+    """风险规则路径：显式路径优先，否则 cwd/config 或仓根 config 兜底。"""
+    if rules_path:
+        return Path(rules_path)
+    for candidate in (Path("config/risk_rules.yaml"),
+                      _repo_default_root() / "config/risk_rules.yaml"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _quality_rules(rules: dict | None = None, rules_path=None) -> dict:
+    """取带质量字段的规则表（allowed_path_prefixes 等）；失败回落传入 rules。"""
+    from . import auto_decompose as auto_dec
+    path = None
+    if isinstance(rules, dict) and rules.get("rules_path"):
+        path = rules.get("rules_path")
+    path = _resolve_rules_path(path or rules_path)
+    if path is not None:
+        try:
+            return auto_dec.load_rules(path)
+        except Exception:  # noqa: BLE001 —— 规则文件损坏时回落硬默认
+            pass
+    qrules = dict(rules or {})
+    qrules.setdefault("allowed_path_prefixes",
+                      list(auto_dec.DEFAULT_ALLOWED_PATH_PREFIXES))
+    qrules.setdefault("protected_path_patterns",
+                      list(auto_dec.DEFAULT_PROTECTED_PATH_PATTERNS))
+    for key, default in (
+            ("confidence_threshold", 0.8), ("low_confidence", 0.9),
+            ("high_confidence", 0.95), ("max_paths_per_draft", 12),
+            ("max_body_chars", 6000), ("max_verify_commands", 3),
+            ("require_new_test_files", True)):
+        qrules.setdefault(key, default)
+    return qrules
+
+
+def _quality_prompt_for(goal_text: str, context: dict | None = None, *,
+                        rules_path=None, rules=None,
+                        repo_root=None) -> dict:
+    from . import auto_decompose as auto_dec
+    rules = _quality_rules(rules, rules_path)
+    root = Path(repo_root) if repo_root else _repo_default_root()
+    return auto_dec.build_quality_prompt(goal_text, context or {}, rules,
+                                         repo_root=root)
+
+
+def decompose_with_prompt(client, prompt: dict) -> str:
+    """用给定 prompt 走真分解（HarnessClient 形态 → 新会话 + chat）。"""
+    from . import harness_client as hc_mod
+    system, user = prompt["system"], prompt["user"]
+    env = getattr(client, "_env", None)
+    try:
+        session = client.create_session(
+            "beacon-decompose", **{"模式": "minimal", "权限预设": "全拒绝"})
+        session_id = str(session.get("id") or session.get("session_id") or "")
+        if not session_id:
+            raise hc_mod.HarnessError(
+                f"建会话失败：{session!r}",
+                code="session_create_failed", raw=repr(session))
+        message = client.chat(session_id, [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ], preset="minimal", **{"权限预设": "全拒绝"})
+        plan = hc_mod.HarnessClient._parse_plan(
+            str(message.get("content") or ""))
+    except (hc_mod.HarnessError, hc_mod.DecomposeParseError) as exc:
+        from . import llm_client as llm_mod
+        config = llm_mod.resolve_config(env)
+        if not config.get("enabled"):
+            raise
+        print(f"[decompose] harness 分解失败（{getattr(exc, 'code', '')}），"
+              "直连模型网关兜底", file=sys.stderr)
+        content = llm_mod.chat(system, user, env=env)
+        plan = hc_mod.HarnessClient._parse_plan(content)
+    return json.dumps(plan, ensure_ascii=False)
+
+
+def decompose_with_quality_prompt(client, goal_text: str,
+                                  context: dict | None = None,
+                                  *, rules_path=None, rules=None,
+                                  repo_root=None) -> tuple[str, dict]:
+    """用新质量 prompt（auto_decompose.build_quality_prompt）走真分解。
+
+    返回 ``(计划 JSON 文本, prompt)``：
+    - client 具备 create_session/chat（HarnessClient 形态）→ 用新 prompt 建会话
+      并聊天，解析计划；失败时按原口径走 llm_client 网关兜底（若已配置）；
+    - client 只有 decompose（旧 fake harness / 测试替身）→ 保持旧调用，向后兼容
+      （此时传入旧口径 goal_text，非 system/user）。
+    """
+    prompt = _quality_prompt_for(goal_text, context, rules_path=rules_path,
+                                 rules=rules, repo_root=repo_root)
+    if not (hasattr(client, "create_session") and hasattr(client, "chat")):
+        return str(client.decompose(goal_text, context or {})), prompt
+    return decompose_with_prompt(client, prompt), prompt
+
+
+def install_quality_decompose_hook() -> bool:
+    """把 HarnessClient.decompose 接到新质量 prompt（幂等，默认开）。
+
+    真夜跑 orchestrator 直接调 harness.decompose；在规则表加载时（每次分解前
+    都会调 load_risk_rules）完成接线，避免改 harness_client.py 本体。
+    """
+    if not quality_enabled():
+        return False
+    try:
+        from . import harness_client as hc_mod
+    except Exception:  # noqa: BLE001
+        return False
+    cls = hc_mod.HarnessClient
+    current = cls.decompose
+    if getattr(current, "_beacon_quality_hook", False):
+        return True
+    original = current
+
+    def _quality_decompose(self, goal_text, context):
+        # 只有「构造新 prompt」本身失败才回落旧实现；网络/解析错误按原样抛。
+        try:
+            prompt = _quality_prompt_for(goal_text, context,
+                                         repo_root=_repo_default_root())
+        except Exception:  # noqa: BLE001
+            if os.environ.get("BEACON_DECOMPOSE_QUALITY_STRICT") == "1":
+                raise
+            return original(self, goal_text, context)
+        return decompose_with_prompt(self, prompt)
+
+    _quality_decompose._beacon_quality_hook = True
+    _quality_decompose._beacon_original = original
+    cls.decompose = _quality_decompose
+    return True
+
+
+def _run_quality_gate(goal: dict, plan: list, rules: dict,
+                      log_file: str | Path, *,
+                      repo_root=None, prompt=None) -> dict | None:
+    """产草稿后的质量评估（validate_paths 进 evaluate_plan_quality + prompt lint）。
+
+    best-effort：评估失败只记审计，不阻断分解；不改 approval（误拆由
+    auto_decompose.process 统一自愈回退人审并计入 healed，与 verify_streak 同口径）。
+    """
+    if not quality_enabled():
+        return None
+    try:
+        from . import auto_decompose as auto_dec
+        qrules = _quality_rules(rules)
+        root = Path(repo_root) if repo_root else _repo_default_root()
+        stats = auto_dec.evaluate_plan_quality(
+            plan, qrules, repo_root=root, prompt=prompt,
+            goal_id=str(goal.get("id", "")))
+        log_mod.audit(
+            log_file, "decompose.quality",
+            goal_id=goal.get("id"), ok=bool(stats.get("ok")),
+            total=stats.get("total"), invalid=stats.get("invalid"),
+            misdecompose_rate=stats.get("misdecompose_rate"),
+            prompt_lint_ok=(stats.get("prompt_lint") or {}).get("ok"))
+        return stats
+    except Exception as exc:  # noqa: BLE001 —— 评估失败不阻断分解
+        try:
+            log_mod.audit(log_file, "decompose.quality_error",
+                          error=str(exc)[:200])
+        except OSError:
+            pass
+        return None
 
 
 def _haystack(task: dict) -> str:
@@ -180,10 +365,16 @@ def _slug(text: str) -> str:
 
 
 def build_drafts(goal: dict, plan: list[dict], rules: dict,
-                 log_file: str | Path = "beacon.log") -> list[dict]:
+                 log_file: str | Path = "beacon.log",
+                 *, repo_root=None, prompt=None,
+                 quality: bool | None = None) -> list[dict]:
     """把分解计划转成草稿列表（含风险分级与 approval 状态）。
 
     校验：verify 非空、depends_on 引用存在、拓扑无环。
+    T-1061：默认（quality_enabled）附带跑分解质量评估
+    （validate_paths / evaluate_plan_quality）；不合格草稿仍保持原 approval，
+    由 auto_decompose.process 自愈回退人审并计入 healed（与 verify_streak 口径一致）。
+    quality=False 或 BEACON_DECOMPOSE_QUALITY=0 时与旧版完全一致。
     """
     if not isinstance(plan, list) or not plan:
         raise DecomposeError("分解计划为空或不是数组")
@@ -259,6 +450,13 @@ def build_drafts(goal: dict, plan: list[dict], rules: dict,
     log_mod.audit(log_file, "decompose.produce",
                   goal_id=goal.get("id"), drafts=len(drafts),
                   high_risk=sum(1 for d in drafts if d["risk"] == "high"))
+    run_quality = quality_enabled() if quality is None else bool(quality)
+    if run_quality:
+        stats = _run_quality_gate(goal, plan, rules, log_file,
+                                  repo_root=repo_root, prompt=prompt)
+        if stats is not None and drafts:
+            # 私有键：write_drafts 落 state 用，不进 frontmatter
+            drafts[0]["_quality_stats"] = stats
     return drafts
 
 
@@ -288,9 +486,18 @@ def draft_frontmatter(draft: dict) -> str:
 
 def write_drafts(drafts_dir: str | Path, drafts: list[dict],
                  log_file: str | Path = "beacon.log") -> list[Path]:
-    """落 drafts/：一个草稿一个文件，命名 D-0001-<标题>.md。"""
+    """落 drafts/：一个草稿一个文件，命名 D-0001-<标题>.md。
+
+    T-1061：若 build_drafts 附带了质量统计（私有键 _quality_stats），同步落
+    state/decompose_quality.json（数据根 state/，供审计与连续值守读取）。
+    """
     drafts_dir = Path(drafts_dir)
     drafts_dir.mkdir(parents=True, exist_ok=True)
+    quality_stats = None
+    for draft in drafts:
+        if "_quality_stats" in draft:
+            quality_stats = draft.pop("_quality_stats")
+            break
     written = []
     for draft in drafts:
         path = drafts_dir / f"{draft['id']}-{_slug(draft['title'])}.md"
@@ -298,6 +505,28 @@ def write_drafts(drafts_dir: str | Path, drafts: list[dict],
                         encoding="utf-8")
         written.append(path)
     log_mod.audit(log_file, "drafts.write", count=len(written))
+    if quality_stats is not None:
+        state_dir = drafts_dir.resolve().parent / "state"
+        state_file = state_dir / "decompose_quality.json"
+        payload = {
+            "updated_at": datetime.now().astimezone().isoformat(
+                timespec="seconds"),
+            "drafts": len(written),
+            "quality": quality_stats,
+        }
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            tmp = state_file.with_name(state_file.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            os.replace(tmp, state_file)
+            log_mod.audit(log_file, "decompose.quality_state",
+                          path=str(state_file),
+                          ok=bool(quality_stats.get("ok")),
+                          invalid=quality_stats.get("invalid"))
+        except OSError as exc:
+            log_mod.audit(log_file, "decompose.quality_state_error",
+                          error=str(exc)[:200])
     return written
 
 
@@ -314,21 +543,30 @@ def decompose(goal_id: str, goals_dir: str | Path,
     """分解一个目标 → 草稿列表（并落盘）。
 
     plan 非 None 时跳过 harness（测试/离线口径）；否则用 client 产计划。
+    T-1061：默认用新质量 prompt（auto_decompose.build_quality_prompt）走真分解，
+    产草稿后跑 validate_paths / evaluate_plan_quality 并把质量统计落 state。
     """
     goal = goals_mod.show_goal(Path(goals_dir), goal_id)
     rules = load_risk_rules(rules_path)
     context = gather_context(repo, hive_dir, goal.get("title", ""))
+    prompt = None
     if plan is None:
         if client is None:
             from . import harness_client as hc_mod
             client = hc_mod.HarnessClient()
-        content = client.decompose(
-            f"目标：{goal.get('title')}\n{goal.get('body', '')}", context)
+        goal_text = f"目标：{goal.get('title')}\n{goal.get('body', '')}"
+        if quality_enabled():
+            content, prompt = decompose_with_quality_prompt(
+                client, goal_text, context, rules_path=rules_path,
+                rules=rules, repo_root=repo)
+        else:
+            content = client.decompose(goal_text, context)
         try:
             plan = json.loads(content)
         except json.JSONDecodeError as exc:
             raise DecomposeError(f"分解计划不是合法 JSON：{exc}") from exc
-    drafts = build_drafts(goal, plan, rules, log_file)
+    drafts = build_drafts(goal, plan, rules, log_file,
+                          repo_root=repo, prompt=prompt)
     write_drafts(drafts_dir, drafts, log_file)
     return drafts
 

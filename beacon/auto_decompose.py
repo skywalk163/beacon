@@ -327,6 +327,56 @@ def watchdog_self_heal(drafts_dir: str | Path,
 # 自动发布（低风险直发 + 人审拦截）
 # ---------------------------------------------------------------------------
 
+def quality_state_path(drafts_dir: str | Path) -> Path:
+    """质量统计 state 文件：数据根 state/quality_stats.json。"""
+    return Path(drafts_dir).resolve().parent / "state" / "quality_stats.json"
+
+
+def write_quality_state(drafts_dir: str | Path, result: dict,
+                        log_file: str | Path = "beacon.log") -> Path | None:
+    """把本轮误拆自愈/质量统计落 state（供 verify_streak/审计读取）。
+
+    字段与 process 返回值/verify_streak 口径一致（healed / attempted / rate）。
+    写入失败只记审计，不影响处理结果。
+    """
+    from datetime import datetime
+    path = quality_state_path(drafts_dir)
+    payload = {
+        "updated_at": datetime.now().astimezone().isoformat(
+            timespec="seconds"),
+        "drafts": int(result.get("drafts", 0) or 0),
+        "attempted": int(result.get("attempted", 0) or 0),
+        "auto_published": [item.get("draft_id")
+                           for item in result.get("auto_published", [])],
+        "escalated": [item.get("draft_id")
+                      for item in result.get("escalated", [])],
+        "healed": result.get("healed", []),
+        "human_review": [item.get("draft_id")
+                         for item in result.get("human_review", [])],
+        "misdecompose_rate": result.get("misdecompose_rate", 0.0),
+        "misdecompose_stats": result.get("misdecompose_stats", {}),
+        "target": TARGET_MISDECOMPOSE_RATE,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+        log_mod.audit(log_file, "auto_decompose.quality_state",
+                      path=str(path), healed=len(payload["healed"]),
+                      attempted=payload["attempted"],
+                      rate=payload["misdecompose_rate"])
+        return path
+    except OSError as exc:
+        try:
+            log_mod.audit(log_file, "auto_decompose.quality_state_error",
+                          error=str(exc)[:200])
+        except OSError:
+            pass
+        return None
+
+
 def process(drafts_dir: str | Path, rules_path: str | Path | None = None,
             rules: dict | None = None,
             log_file: str | Path = "beacon.log",
@@ -413,7 +463,7 @@ def process(drafts_dir: str | Path, rules_path: str | Path | None = None,
 
     attempted = len(auto_published) + len(escalated) + len(healed)
     rate = round(len(healed) / attempted, 4) if attempted else 0.0
-    return {
+    result = {
         "drafts": len(drafts),
         "attempted": attempted,
         "auto_published": auto_published,
@@ -430,6 +480,10 @@ def process(drafts_dir: str | Path, rules_path: str | Path | None = None,
         },
         "applied": apply,
     }
+    if apply:
+        result["quality_state"] = str(quality_state_path(drafts_dir))
+        write_quality_state(drafts_dir, result, log_file=log_file)
+    return result
 
 
 def auto_publish(drafts_dir: str | Path, rules_path: str | Path | None = None,
@@ -546,7 +600,7 @@ def evaluate_plan_quality(plan: list, rules: dict | None = None, *,
     if isinstance(plan, list) and plan:
         try:
             drafts = dec.build_drafts({"id": goal_id, "title": "质量回放"},
-                                      plan, rules)
+                                      plan, rules, quality=False)
         except Exception as exc:  # noqa: BLE001 - 计划结构非法时逐项宽松评估
             build_error = str(exc)
             title_to_id: dict[str, str] = {}
