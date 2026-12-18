@@ -136,37 +136,55 @@ if [ -d "$DATA_ROOT/evidence" ]; then
 fi
 
 # 4) 可选验收（有证据文件时自动跑）
-if [ "$VERIFY" = "1" ] && [ -f "$REPORT_DIR/hive_cards.json" ]; then
-  "$PY" "$SCRIPT_DIR/verify_night_run.py" "$REPORT_DIR" --json \
-    > "$REPORT_DIR/verify.json" 2> "$REPORT_DIR/verify.err"
-  VERIFY_RC=$?
-  [ -s "$REPORT_DIR/verify.err" ] && cat "$REPORT_DIR/verify.err" >&2
-  echo "[run_night] verify rc=$VERIFY_RC（见 $REPORT_DIR/verify.json）"
+# T-1047 退出码语义：
+#   0  = 夜跑成功且验收通过（或 BEACON_VERIFY=0 明确跳过验收）
+#   20 = 夜跑成功但验收未通过（verify_night_run / verify_nogateway rc≠0）
+#   21 = 夜跑成功但验收不可得（缺 hive_cards.json / service_requests.jsonl，无法执行对应验收）
+#   其余 = 夜跑失败（preflight/run-night 原退出码），与「夜跑成功但验收问题」区分开
+VERIFY_RC=0
+NOGATEWAY_RC=0
+VERIFY_UNAVAILABLE=""
+if [ "$VERIFY" = "1" ]; then
+  if [ -f "$REPORT_DIR/hive_cards.json" ]; then
+    "$PY" "$SCRIPT_DIR/verify_night_run.py" "$REPORT_DIR" --json \
+      > "$REPORT_DIR/verify.json" 2> "$REPORT_DIR/verify.err"
+    VERIFY_RC=$?
+    [ -s "$REPORT_DIR/verify.err" ] && cat "$REPORT_DIR/verify.err" >&2
+    echo "[run_night] verify rc=$VERIFY_RC（见 $REPORT_DIR/verify.json）"
+  else
+    VERIFY_UNAVAILABLE="hive_cards.json"
+    echo "[run_night] verify 不可得：缺少 $REPORT_DIR/hive_cards.json" >&2
+  fi
 else
-  VERIFY_RC=0
+  echo "[run_night] BEACON_VERIFY=$VERIFY，跳过验收"
 fi
 
 if [ "$RUN_RC" -ne 0 ]; then
-  echo "[run_night] run-night 退出码 $RUN_RC" >&2
+  echo "[run_night] 夜跑失败：run-night 退出码 $RUN_RC" >&2
   exit "$RUN_RC"
 fi
 
 # 5) 零网关验收（T-0970）：P0 门禁 + 零网关判据，有 trace 证据时自动跑
-if [ "$VERIFY" = "1" ] && [ -f "$REPORT_DIR/service_requests.jsonl" ]; then
-  "$PY" "$SCRIPT_DIR/verify_nogateway.py" "$REPORT_DIR" --json \
-    > "$REPORT_DIR/verify_nogateway.json" 2> "$REPORT_DIR/verify_nogateway.err"
-  NOGATEWAY_RC=$?
-  [ -s "$REPORT_DIR/verify_nogateway.err" ] && cat "$REPORT_DIR/verify_nogateway.err" >&2
-  echo "[run_night] verify_nogateway rc=$NOGATEWAY_RC（见 $REPORT_DIR/verify_nogateway.json）"
-else
-  NOGATEWAY_RC=0
+if [ "$VERIFY" = "1" ]; then
+  if [ -f "$REPORT_DIR/service_requests.jsonl" ]; then
+    "$PY" "$SCRIPT_DIR/verify_nogateway.py" "$REPORT_DIR" --json \
+      > "$REPORT_DIR/verify_nogateway.json" 2> "$REPORT_DIR/verify_nogateway.err"
+    NOGATEWAY_RC=$?
+    [ -s "$REPORT_DIR/verify_nogateway.err" ] && cat "$REPORT_DIR/verify_nogateway.err" >&2
+    echo "[run_night] verify_nogateway rc=$NOGATEWAY_RC（见 $REPORT_DIR/verify_nogateway.json）"
+  else
+    [ -z "$VERIFY_UNAVAILABLE" ] && VERIFY_UNAVAILABLE="service_requests.jsonl"
+    echo "[run_night] verify_nogateway 不可得：缺少 $REPORT_DIR/service_requests.jsonl" >&2
+  fi
 fi
 
-if [ "$VERIFY_RC" -ne 0 ]; then
-  exit "$VERIFY_RC"
+if [ "$VERIFY_RC" -ne 0 ] || [ "$NOGATEWAY_RC" -ne 0 ]; then
+  echo "[run_night] 夜跑成功但验收未通过（verify rc=$VERIFY_RC，verify_nogateway rc=$NOGATEWAY_RC）" >&2
+  exit 20
 fi
-if [ "$NOGATEWAY_RC" -ne 0 ]; then
-  exit "$NOGATEWAY_RC"
+if [ -n "$VERIFY_UNAVAILABLE" ]; then
+  echo "[run_night] 夜跑成功但验收不可得（缺 $VERIFY_UNAVAILABLE）" >&2
+  exit 21
 fi
 echo "[run_night] 完成：$REPORT_DIR"
 exit 0

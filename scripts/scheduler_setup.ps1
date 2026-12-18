@@ -10,7 +10,9 @@
   - Unregister ：卸载任务
   - Status     ：查询任务状态、上次/下次运行时间与当前生效的 LLM 网关模型（脱敏）
   - Export     ：导出任务 XML（Task Scheduler 原生格式）
-  - RunNow     ：加载环境凭据后执行 `python -m beacon.cli run-night`，失败发告警
+  - RunNow     ：加载环境凭据后经 POSIX sh 执行 scripts\run_night.sh 完整链路
+                 （preflight → run-night → 归档 → verify_night_run + verify_nogateway），
+                 失败/验收未通过发告警；无 sh 时才回退裸 CLI run-night（T-1047）
 
   凭据不写进任务参数/XML：RunNow 先由 scripts/setup_env.ps1 从 DSH 配置与
   lightharness 进程环境/.env 做文件级兜底，再由 beacon.credential 从 Windows
@@ -35,6 +37,8 @@ param(
     [string]$ExportPath = '',
     [string]$SetupEnvScript = '',
     [string]$LlmModel = '',
+    [string]$DataRoot = '',
+    [string]$ShPath = '',
     [switch]$DryRun
 )
 
@@ -118,6 +122,49 @@ function Get-BeaconCredentialRequireArgs {
     return @('--require')
 }
 
+function ConvertTo-BeaconShPath {
+    # Git Bash / POSIX sh 对 Windows 反斜杠路径敏感：统一成正斜杠（G:/...）。
+    param([string]$PathValue)
+    if (-not $PathValue) { return '' }
+    return ($PathValue -replace '\\', '/')
+}
+
+function Resolve-BeaconDataRoot {
+    # T-1047：run_night.sh 需要明确的数据根（goals/drafts/state/reports/evidence）。
+    # 优先级：-DataRoot 参数 > 进程 env BEACON_DATA_ROOT > 配置 yaml goals_dir 的父目录
+    # > RepoRoot（默认同根部署）。
+    if ($DataRoot) { return (Resolve-Path -LiteralPath $DataRoot).Path }
+    if ($env:BEACON_DATA_ROOT) { return $env:BEACON_DATA_ROOT }
+    $goalsDir = Get-BeaconConfigValue 'goals_dir'
+    if ($goalsDir -and [System.IO.Path]::IsPathRooted($goalsDir)) {
+        return (Split-Path -Parent $goalsDir)
+    }
+    return $RepoRoot
+}
+
+function Resolve-BeaconShell {
+    # T-1047：优先真实 Git for Windows sh.exe，其次 PATH 上的 sh.exe / sh。
+    param([string]$ExplicitPath)
+    if ($ExplicitPath) { return $ExplicitPath }
+    $candidates = @()
+    if ($env:ProgramFiles) {
+        $candidates += (Join-Path $env:ProgramFiles 'Git\bin\sh.exe')
+        $candidates += (Join-Path $env:ProgramFiles 'Git\usr\bin\sh.exe')
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Git\bin\sh.exe')
+        $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Git\usr\bin\sh.exe')
+    }
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    $shExe = Get-Command sh.exe -ErrorAction SilentlyContinue
+    if ($shExe) { return $shExe.Source }
+    $shCmd = Get-Command sh -ErrorAction SilentlyContinue
+    if ($shCmd) { return $shCmd.Source }
+    return ''
+}
+
 switch ($Action) {
     'RunNow' {
         Set-Location -LiteralPath $RepoRoot
@@ -173,14 +220,46 @@ switch ($Action) {
                 --log-file (Join-Path $RepoRoot 'beacon.log') *>> $LogPath
             exit $LASTEXITCODE
         }
-        & $PythonPath -m beacon.cli run-night *>> $LogPath
-        $code = $LASTEXITCODE
+        # T-1047：RunNow 走 scripts/run_night.sh 完整链路（preflight → run-night →
+        # 归档产物 → verify_night_run + verify_nogateway），不再是裸 CLI 一轮。
+        # 产物落 <DataRoot>/reports/night-<date>/；退出码语义：
+        #   0=夜跑+验收通过；20=夜跑成功但验收未通过；21=夜跑成功但验收不可得；
+        #   其余=夜跑/preflight/凭据失败的原退出码。
+        $resolvedDataRoot = Resolve-BeaconDataRoot
+        $runNightScript = Join-Path $RepoRoot 'scripts\run_night.sh'
+        $shRun = Resolve-BeaconShell -ExplicitPath $ShPath
+        if ($shRun -and (Test-Path -LiteralPath $runNightScript)) {
+            $env:BEACON_CODE_ROOT = ConvertTo-BeaconShPath $RepoRoot
+            $env:BEACON_DATA_ROOT = ConvertTo-BeaconShPath $resolvedDataRoot
+            if ($ConfigPath) { $env:BEACON_CONFIG = ConvertTo-BeaconShPath $ConfigPath }
+            $env:BEACON_PYTHON = ConvertTo-BeaconShPath $PythonPath
+            $env:BEACON_RUN_DATE = (Get-Date).ToString('yyyy-MM-dd')
+            $env:BEACON_VERIFY = '1'
+            Add-Content -LiteralPath $LogPath -Encoding UTF8 `
+                -Value ("[{0}] run_night.sh 完整链路：sh={1} script={2} data={3}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $shRun, $runNightScript, $resolvedDataRoot)
+            & $shRun (ConvertTo-BeaconShPath $runNightScript) *>> $LogPath
+            $code = $LASTEXITCODE
+        } else {
+            Add-Content -LiteralPath $LogPath -Encoding UTF8 `
+                -Value ("[{0}] 未找到 POSIX sh 或 run_night.sh，回退裸 CLI run-night（无归档/verify）" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'))
+            & $PythonPath -m beacon.cli run-night *>> $LogPath
+            $code = $LASTEXITCODE
+        }
         Add-Content -LiteralPath $LogPath -Encoding UTF8 `
             -Value ("[{0}] beacon run-night 退出 code={1}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $code)
         if ($code -ne 0) {
+            $failTitle = 'beacon run-night 失败'
+            $failMessage = ("exit code " + $code)
+            if ($code -eq 20) {
+                $failTitle = 'beacon 夜跑成功但验收未通过'
+                $failMessage = 'run_night.sh exit code 20（夜跑成功，verify 未通过）'
+            } elseif ($code -eq 21) {
+                $failTitle = 'beacon 夜跑成功但验收不可得'
+                $failMessage = 'run_night.sh exit code 21（夜跑成功，验收证据缺失未执行）'
+            }
             & $PythonPath -m beacon.alert --level error `
-                --title 'beacon run-night 失败' `
-                --message ("exit code " + $code) `
+                --title $failTitle `
+                --message $failMessage `
                 --log-file (Join-Path $RepoRoot 'beacon.log') *>> $LogPath
         }
         exit $code
