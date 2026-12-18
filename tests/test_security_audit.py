@@ -122,6 +122,90 @@ def test_real_repo_scan_is_clean_with_whitelist_annotations():
                for f in report["whitelisted"])
 
 
+# T-1059 反证样例：真实形态的 git SHA（40 hex）/ hive 租约 ID（32 hex）
+SAMPLE_HEAD_SHA = "bf6a1c9d2e8f4a7b3c5d6e9f0a1b2c3d4e5f6071"
+SAMPLE_BASE_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+SAMPLE_LEASE_ID = "6017f4a2c9de4b3f8a1e5d7c9b2f4a6c"
+SAMPLE_FENCE_ID = "c3d4e5f60718293a4b5c6d7e8f90a1b2"
+
+
+def test_hive_result_artifact_ids_whitelisted_by_json_key_context(tmp_path):
+    """hive_result 产物里的 head/base 40hex + lease_id/fence 32hex 不判 LEAK。"""
+    artifact = (tmp_path / "reports" / "night-2026-12-17-nogateway"
+                / "hive_results" / "T-1013.json")
+    payload = {
+        "task": "T-1013",
+        "agent": "doubao-mac",
+        "status": "done",
+        "branch": "task/T-1013",
+        "base": SAMPLE_BASE_SHA,
+        "head": SAMPLE_HEAD_SHA,
+        "parent": SAMPLE_BASE_SHA,
+        "commit": SAMPLE_HEAD_SHA,
+        "sha": SAMPLE_BASE_SHA,
+        "lease_id": SAMPLE_LEASE_ID,
+        "fence": SAMPLE_FENCE_ID,
+        "claim_fence": SAMPLE_FENCE_ID,
+        "result_fence": SAMPLE_LEASE_ID,
+        "memory_id": "mem-2026-12-17-1013",
+        "card_id": "T-1013",
+        "summary": "中文结果摘要（UTF-8）",
+    }
+    _write(artifact, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    report = scan.scan_repo(tmp_path)
+    assert report["ok"] is True, scan.format_report(report)[:2000]
+    assert report["leak_count"] == 0
+    reasons = [f["whitelist_reason"] for f in report["whitelisted"]]
+    assert any("上下文字段白名单" in r and "head" in r for r in reasons)
+    assert any("上下文字段白名单" in r and "lease_id" in r for r in reasons)
+
+
+def test_hex_and_random_tokens_without_key_context_still_flagged(tmp_path):
+    """白名单不按纯 hex 放行：没有合法 key 上下文（或 key 不在白名单）仍判 LEAK。"""
+    artifact = (tmp_path / "reports" / "night-2026-12-17-nogateway"
+                / "hive_results" / "T-1014.json")
+    _write(artifact, json.dumps({
+        "task": "T-1014",
+        "blob": SAMPLE_HEAD_SHA,
+        "payload": SAMPLE_LEASE_ID,
+    }, ensure_ascii=False, indent=2) + "\n")
+    _write(tmp_path / "notes" / "raw.txt", SAMPLE_HEAD_SHA + "\n")
+    report = scan.scan_repo(tmp_path)
+    assert report["ok"] is False
+    leak_paths = {f["path"] for f in report["leaks"]}
+    assert any(p.endswith("hive_results/T-1014.json") for p in leak_paths)
+    assert "notes/raw.txt" in leak_paths
+    assert all(f["kind"] == "high_entropy_token"
+               for f in report["leaks"] if f["path"] == "notes/raw.txt")
+
+
+def test_real_secret_in_head_field_still_flagged(tmp_path):
+    """反证：真密钥塞进 head/base 字段必须仍命中（key 白名单不能太宽）。"""
+    artifact = (tmp_path / "reports" / "night-2026-12-17-nogateway"
+                / "hive_results" / "T-9999.json")
+    _write(artifact, json.dumps({
+        "task": "T-9999",
+        "head": FAKE_SK,
+        "base": FAKE_ENTROPY,
+        "lease_id": SAMPLE_LEASE_ID,
+    }, ensure_ascii=False, indent=2) + "\n")
+    report = scan.scan_repo(tmp_path)
+    assert report["ok"] is False
+    assert report["leak_count"] >= 2
+    leaked_kinds = {(f["path"], f["kind"]) for f in report["leaks"]}
+    rel = ("reports/night-2026-12-17-nogateway/hive_results/T-9999.json")
+    assert (rel, "openai_sk") in leaked_kinds
+    assert any(path == rel and kind == "high_entropy_token"
+               for path, kind in leaked_kinds)
+    # 同一产物里的合法 lease_id 仍按上下文白名单，不误报
+    assert any(f["whitelisted"] and "lease_id" in f["whitelist_reason"]
+               for f in report["whitelisted"])
+    rendered = scan.format_report(report) + json.dumps(
+        report, ensure_ascii=False)
+    assert FAKE_SK not in rendered
+    assert FAKE_ENTROPY not in rendered
+
+
 # ---------------------------------------------------------------------------
 # 2. 越界写入审计（state + beacon.log + git status，只读）
 # ---------------------------------------------------------------------------
