@@ -328,3 +328,180 @@ def test_resolve_hive_dir_finds_sibling(tmp_path):
     root = tmp_path / "beacon"
     root.mkdir()
     assert preflight.resolve_hive_dir({}, root=root, env={}) == sibling
+
+# -- T-1026：LLM 网关兜底模式 -------------------------------------------------
+
+def _gateway_env(**extra):
+    env = _env(BEACON_LLM_KEY="gw-secret-key-abcdef123456",
+               BEACON_LLM_MODEL="buddy/hy4flash-free",
+               BEACON_LLM_URL="http://127.0.0.1:8326/v1")
+    env.update(extra)
+    return env
+
+
+class _RecordingHttp(_Http):
+    """记录每次请求的 headers，便于断言 Bearer 与脱敏。"""
+
+    def __init__(self, responses=None, raises=None):
+        super().__init__(responses=responses, raises=raises)
+        self.requests = []
+
+    def __call__(self, url, timeout=5.0, headers=None):
+        self.requests.append({"url": url, "headers": dict(headers or {})})
+        return super().__call__(url, timeout=timeout, headers=headers)
+
+
+def _gateway_models_response(models=("buddy/hy4flash-free", "other/model")):
+    return 200, json.dumps({"object": "list", "data": [
+        {"id": m, "object": "model"} for m in models]})
+
+
+def test_harness_red_gateway_green_degrades_overall_ok(hive_dir, tmp_path):
+    env = _gateway_env()
+    env.pop(preflight.HARNESS_TOKEN_ENV, None)  # 无 harness token
+    http = _RecordingHttp(responses={
+        "8326": _gateway_models_response(),
+        # harness 端口不可达
+    }, raises={"60270": URLError("connection refused")})
+    report = preflight.run_preflight(
+        {"hive_dir": str(hive_dir)}, root=tmp_path, env=env,
+        hive_runner=_HiveRunner(), http_get=http)
+
+    assert report["ok"] is True
+    assert report["failed"] == []
+    assert report["missing_tokens"] == []
+    assert report["degraded"] is True
+    assert report["degraded_probes"] == ["lightharness"]
+    assert report["fallback"] == "llm_gateway"
+
+    names = [p["name"] for p in report["probes"]]
+    assert names == ["hive", "lightmem", "lightharness", "hiveteam",
+                     "gitea", "llm_gateway"]
+    assert report["checks"] == report["probes"]
+    by_name = {p["name"]: p for p in report["probes"]}
+    harness = by_name["lightharness"]
+    assert harness["ok"] is True
+    assert harness["degraded"] is True
+    assert harness["fallback"] == "llm_gateway"
+    assert "harness 不可达，分解走 LLM 网关兜底" in harness["detail"]
+    assert harness["token"] == "not_required"
+    gw = by_name["llm_gateway"]
+    assert gw["ok"] is True and gw["reachable"] is True
+    assert gw["model"] == "buddy/hy4flash-free"
+    assert gw["model_found"] is True
+
+    text = preflight.format_report(report)
+    assert "通过（6/6，降级 1：lightharness）" in text
+    assert "[DEG ]" in text
+    assert "fallback=llm_gateway" in text
+
+    # ensure_ready 放行 degraded 模式
+    assert preflight.ensure_ready(report) is report
+
+    # /models 带 Bearer，且密钥值/Authorization 不进报告
+    gw_reqs = [r for r in http.requests if "8326" in r["url"]]
+    assert len(gw_reqs) == 1 and gw_reqs[0]["url"].endswith("/v1/models")
+    assert gw_reqs[0]["headers"].get("Authorization") == \
+        "Bearer gw-secret-key-abcdef123456"
+    dumped = json.dumps(report, ensure_ascii=False)
+    for secret in ("gw-secret-key-abcdef123456", "Bearer "):
+        assert secret not in dumped
+        assert secret not in text
+
+
+def test_harness_red_gateway_unconfigured_still_red(tmp_path):
+    # 未配置 BEACON_LLM_MODEL：不启用 llm_gateway，harness 红仍整体红
+    env = {preflight.LIGHTMEM_TOKEN_ENV: "lm-secret-value-1234567890"}
+    http = _Http(raises={"60270": URLError("connection refused")})
+    report = preflight.run_preflight(
+        {"hive_dir": str(tmp_path)}, root=tmp_path, env=env,
+        hive_runner=_HiveRunner(), http_get=http)
+    assert report["ok"] is False
+    assert "lightharness" in report["failed"]
+    assert report["missing_tokens"] == [preflight.HARNESS_TOKEN_ENV]
+    assert report["degraded"] is False
+    assert [p["name"] for p in report["probes"]] == list(
+        preflight.PROBE_NAMES)
+    with pytest.raises(preflight.PreflightError):
+        preflight.ensure_ready(report)
+
+
+def test_harness_red_gateway_unreachable_still_red(tmp_path):
+    env = _gateway_env()
+    env.pop(preflight.HARNESS_TOKEN_ENV, None)
+    http = _Http(raises={
+        "60270": URLError("connection refused"),
+        "8326": URLError("gateway refused"),
+    })
+    report = preflight.run_preflight(
+        {"hive_dir": str(tmp_path)}, root=tmp_path, env=env,
+        hive_runner=_HiveRunner(), http_get=http)
+    assert report["ok"] is False
+    assert set(report["failed"]) == {"lightharness", "llm_gateway"}
+    assert report["degraded"] is False
+    gw = next(p for p in report["probes"] if p["name"] == "llm_gateway")
+    assert gw["ok"] is False and gw["reachable"] is False
+    harness = next(p for p in report["probes"] if p["name"] == "lightharness")
+    assert harness["ok"] is False and harness["degraded"] is False
+    with pytest.raises(preflight.PreflightError):
+        preflight.ensure_ready(report)
+
+
+def test_harness_green_unchanged_even_with_gateway(hive_dir, tmp_path):
+    env = _gateway_env()
+    http = _Http(responses={"8326": _gateway_models_response()})
+    report = preflight.run_preflight(
+        {"hive_dir": str(hive_dir)}, root=tmp_path, env=env,
+        hive_runner=_HiveRunner(), http_get=http)
+    assert report["ok"] is True
+    assert report["degraded"] is False
+    assert report["degraded_probes"] == []
+    assert report["fallback"] is None
+    harness = next(p for p in report["probes"] if p["name"] == "lightharness")
+    assert harness["ok"] is True
+    assert harness["degraded"] is False
+    assert harness["fallback"] is None
+    assert harness["token"] == "present"
+    gw = next(p for p in report["probes"] if p["name"] == "llm_gateway")
+    assert gw["ok"] is True
+    text = preflight.format_report(report)
+    assert "通过（6/6）" in text
+    assert "降级" not in text
+
+
+def test_llm_gateway_probe_reachable_and_model_not_listed(tmp_path):
+    env = _gateway_env()
+    http = _RecordingHttp(responses={
+        "8326": _gateway_models_response(models=("only/other-model",))})
+    probe = preflight.probe_llm_gateway({}, env=env, http_get=http)
+    assert probe["name"] == "llm_gateway"
+    assert probe["ok"] is True
+    assert probe["reachable"] is True
+    assert probe["models_count"] == 1
+    assert probe["model_found"] is False
+    assert "不在列表" in probe["detail"]
+    assert "gw-secret-key-abcdef123456" not in json.dumps(
+        probe, ensure_ascii=False)
+
+
+def test_llm_gateway_probe_unreachable(tmp_path):
+    env = _gateway_env()
+    http = _Http(raises={"8326": URLError("connection refused")})
+    probe = preflight.probe_llm_gateway({}, env=env, http_get=http)
+    assert probe["ok"] is False
+    assert probe["reachable"] is False
+    assert "unreachable" in probe["error"]
+    assert "gw-secret-key-abcdef123456" not in json.dumps(
+        probe, ensure_ascii=False)
+
+
+def test_llm_gateway_probe_missing_key_reports_without_secret(tmp_path):
+    env = {
+        "BEACON_LLM_MODEL": "buddy/hy4flash-free",
+        "BEACON_LLM_KEY_FILE": str(tmp_path / "does-not-exist.key"),
+    }
+    probe = preflight.probe_llm_gateway({}, env=env, http_get=_Http())
+    assert probe["ok"] is False
+    assert probe["token"] == "missing"
+    assert "token_missing" in probe["error"]
+    assert probe["model_found"] is None
