@@ -36,6 +36,25 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from pathlib import Path
+
+from . import log as log_mod
+from . import org as org_mod
+from . import paths as paths_mod
+from . import permissions as perm_mod
+
+# T-1080：凭据作用域配置（凭据名 -> 允许岗位/角色）
+DEFAULT_SCOPE_FILE = "config/credential_scope.yaml"
+BUILTIN_SCOPES: dict[str, dict[str, list[str]]] = {
+    "lightmem_token": {
+        "roles": ["operator", "reviewer", "finance"],
+        "positions": ["lead", "reviewer", "finance"],
+    },
+    "harness_token": {
+        "roles": ["operator"],
+        "positions": ["lead"],
+    },
+}
 
 # 规范化凭据名 → 环境变量名 / Credential Manager 目标名
 DEFAULT_SPECS: dict[str, dict[str, str]] = {
@@ -81,6 +100,22 @@ class CredentialMissing(CredentialError):
 
 class CredentialBackendUnavailable(CredentialError):
     """后端在当前平台不可用（例如非 Windows 上的凭据管理器）。"""
+
+
+class CredentialDenied(CredentialError):
+    """岗位/角色不在凭据作用域内：消息只含凭据名与岗位，绝不含值。"""
+
+    def __init__(self, name: str, role: str = "", position: str = "",
+                 reason: str = ""):
+        self.name = str(name)
+        self.role = str(role or "")
+        self.position = str(position or "")
+        self.reason = str(reason or "")
+        text = (f"凭据访问被拒：{self.name}"
+                f"（角色={self.role or '未知'}，岗位={self.position or '未知'}）")
+        if self.reason:
+            text += f"：{self.reason}"
+        super().__init__(text)
 
 
 @dataclass(frozen=True)
@@ -309,6 +344,127 @@ def default_backends(environ: dict | None = None) -> list:
 
 
 # ---------------------------------------------------------------------------
+# T-1080：凭据最小权限作用域（role-scoped）
+# ---------------------------------------------------------------------------
+
+def default_scope_path(root: str | Path | None = None) -> Path:
+    base = Path(root) if root is not None \
+        else Path(__file__).resolve().parent.parent
+    return base / DEFAULT_SCOPE_FILE
+
+
+def _scope_list(value) -> list[str]:
+    if value in (None, ""):
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    return [item.strip() for item in str(value).replace(";", ",").split(",")
+            if item.strip()]
+
+
+def validate_scope_config(raw: dict) -> tuple[bool, list[str], dict]:
+    """校验凭据作用域配置；返回 (ok, errors, model{credential_key: {roles, positions}})。"""
+    errors: list[str] = []
+    if not isinstance(raw, dict) or not isinstance(raw.get("scopes"), dict) \
+            or not raw.get("scopes"):
+        return False, ["缺少 scopes 映射"], {}
+    scopes: dict[str, dict[str, list[str]]] = {}
+    for name, body in raw["scopes"].items():
+        key = spec_for(str(name).strip()).key
+        if not isinstance(body, dict):
+            errors.append(f"scopes.{key} 必须是映射")
+            continue
+        roles = _scope_list(body.get("roles"))
+        positions = _scope_list(body.get("positions"))
+        if not roles and not positions:
+            errors.append(f"scopes.{key} 需要 roles 或 positions")
+            continue
+        scopes[key] = {"roles": roles, "positions": positions}
+    return (not errors and bool(scopes)), errors, scopes
+
+
+def load_credential_scope(path: str | Path | None = None, *,
+                          root: str | Path | None = None) -> dict:
+    """加载 config/credential_scope.yaml；缺失/损坏回退内置最小作用域。"""
+    scope_path = Path(path) if path not in (None, "") \
+        else default_scope_path(root)
+    try:
+        text = scope_path.read_text(encoding="utf-8-sig")
+        raw = paths_mod.parse_simple_yaml(text)
+    except Exception:  # noqa: BLE001 - 坏配置回退内置
+        raw = {}
+    ok, _errors, model = validate_scope_config(raw)
+    if ok:
+        return model
+    return {k: {"roles": list(v["roles"]),
+                "positions": list(v["positions"])}
+            for k, v in BUILTIN_SCOPES.items()}
+
+
+def _normalize_actor(actor, org_model: dict | None = None) -> dict:
+    """与 permissions.can 同一套 actor 归一化（str 成员 id 或 dict）。"""
+    model = org_model if isinstance(org_model, dict) \
+        else org_mod.load_org_config()
+    return perm_mod._norm_actor(actor, model)
+
+
+def scope_allows(name: str, actor, *, scope: dict | None = None,
+                 scope_path: str | Path | None = None,
+                 org_model: dict | None = None) -> tuple[bool, str, dict]:
+    """判定 actor 是否可解析该凭据：返回 (allow, reason, normalized_actor)。"""
+    model = scope if isinstance(scope, dict) \
+        else load_credential_scope(scope_path)
+    norm = _normalize_actor(actor, org_model)
+    key = spec_for(name).key
+    entry = model.get(key)
+    if not isinstance(entry, dict):
+        return False, f"credential_not_in_scope:{key}", norm
+    roles = list(entry.get("roles") or [])
+    positions = list(entry.get("positions") or [])
+    if roles and norm.get("role") not in roles:
+        return False, f"role_not_allowed:{norm.get('role')}", norm
+    if positions and norm.get("position") not in positions:
+        return False, f"position_not_allowed:{norm.get('position')}", norm
+    return True, "allowed", norm
+
+
+def _maybe_actor_positional(actor, backends):
+    """兼容 resolve(name, actor) 的第二位置参数写法（actor dict/str）。"""
+    if actor is None and backends is not None and not isinstance(
+            backends, (list, tuple)):
+        return backends, None
+    return actor, backends
+
+
+def _audit_credential(log_file: str | Path, action: str, **fields) -> dict | None:
+    """凭据审计统一脱敏落盘（绝不写值）；写盘失败不拖垮调用方。"""
+    safe = perm_mod._scrub(fields)
+    try:
+        return log_mod.audit(log_file, action, **safe)
+    except OSError:
+        return None
+
+
+def _audit_deprecated(entry: str, name: str, log_file: str | Path,
+                      audit: bool) -> None:
+    if not audit:
+        return
+    spec = spec_for(name)
+    _audit_credential(log_file, "credential.deprecated",
+                      entry=entry, credential=spec.key,
+                      reason="no_actor_v10_compat")
+
+
+def _audit_denied(name: str, norm: dict, reason: str, log_file: str | Path,
+                  audit: bool, entry: str = "") -> None:
+    if not audit:
+        return
+    spec = spec_for(name)
+    _audit_credential(log_file, "credential.denied", entry=entry,
+                      credential=spec.key, actor=norm, reason=reason)
+
+
+# ---------------------------------------------------------------------------
 # 解析
 # ---------------------------------------------------------------------------
 
@@ -330,8 +486,26 @@ def lookup(name: str, backends=None, environ: dict | None = None
     return None
 
 
-def resolve(name: str, backends=None, environ: dict | None = None) -> str:
-    """取一个凭据值；缺失抛 :class:`CredentialMissing`。"""
+def resolve(name: str, backends=None, environ: dict | None = None, *,
+            actor=None, scope_path: str | Path | None = None,
+            org_model: dict | None = None, log_file: str | Path = "beacon.log",
+            audit: bool = True) -> str:
+    """取一个凭据值；缺失抛 :class:`CredentialMissing`。
+
+    T-1080：传 ``actor`` 时先做 role-scoped 作用域判定，岗位不匹配抛
+    :class:`CredentialDenied`（消息只含名字与岗位，不含值）；不传 actor 时
+    保持 V10 语义并记录 deprecation 审计。
+    """
+    actor, backends = _maybe_actor_positional(actor, backends)
+    if actor is None:
+        _audit_deprecated("resolve", name, log_file, audit)
+    else:
+        allowed, reason, norm = scope_allows(
+            name, actor, scope_path=scope_path, org_model=org_model)
+        if not allowed:
+            _audit_denied(name, norm, reason, log_file, audit, entry="resolve")
+            raise CredentialDenied(spec_for(name).key, norm.get("role", ""),
+                                   norm.get("position", ""), reason)
     found = lookup(name, backends=backends, environ=environ)
     if found is None:
         spec = spec_for(name)
@@ -342,9 +516,30 @@ def resolve(name: str, backends=None, environ: dict | None = None) -> str:
     return found.value
 
 
-def require(names=None, backends=None, environ: dict | None = None) -> dict:
-    """批量取凭据，返回 ``{env_name: value}``；任一缺失抛错（一次报全）。"""
+def require(names=None, backends=None, environ: dict | None = None, *,
+            actor=None, scope_path: str | Path | None = None,
+            org_model: dict | None = None, log_file: str | Path = "beacon.log",
+            audit: bool = True) -> dict:
+    """批量取凭据，返回 ``{env_name: value}``；任一缺失抛错（一次报全）。
+
+    T-1080：传 ``actor`` 时逐个凭据做作用域判定，任一越权即抛
+    :class:`CredentialDenied`（不返回值）；不传 actor 保持 V10 兼容 + 审计。
+    """
+    actor, backends = _maybe_actor_positional(actor, backends)
     selected = list(names or DEFAULT_NAMES)
+    if actor is None:
+        _audit_deprecated("require", selected[0] if selected else "",
+                          log_file, audit)
+    else:
+        for name in selected:
+            allowed, reason, norm = scope_allows(
+                name, actor, scope_path=scope_path, org_model=org_model)
+            if not allowed:
+                _audit_denied(name, norm, reason, log_file, audit,
+                              entry="require")
+                raise CredentialDenied(spec_for(name).key,
+                                       norm.get("role", ""),
+                                       norm.get("position", ""), reason)
     values: dict[str, str] = {}
     missing: list[str] = []
     for name in selected:
@@ -361,18 +556,38 @@ def require(names=None, backends=None, environ: dict | None = None) -> dict:
     return values
 
 
-def mask_report(names=None, backends=None, environ: dict | None = None) -> dict:
+def mask_report(names=None, backends=None, environ: dict | None = None, *,
+                actor=None, scope_path: str | Path | None = None,
+                org_model: dict | None = None,
+                log_file: str | Path = "beacon.log",
+                audit: bool = True) -> dict:
     """脱敏状态报告：``{env: {present, source, length, target, label}}``。
 
     只报来源与长度；值绝不出现在返回值里（连哈希都不给，避免离线爆破）。
+    T-1080：传 actor 时被拒凭据只报 ``allowed=False, present=False, length=0``，
+    不泄露是否装配/长度；不传 actor 时返回字段与 V10 逐字段一致。
     """
+    actor, backends = _maybe_actor_positional(actor, backends)
     selected = list(names or DEFAULT_NAMES)
+    if actor is None:
+        _audit_deprecated("mask_report", selected[0] if selected else "",
+                          log_file, audit)
     chain = backends if backends is not None else default_backends(environ)
     report: dict[str, dict] = {}
     for name in selected:
         spec = spec_for(name)
-        found = lookup(name, backends=chain, environ=environ)
-        report[spec.env] = {
+        allowed = True
+        reason = ""
+        norm = None
+        if actor is not None:
+            allowed, reason, norm = scope_allows(
+                name, actor, scope_path=scope_path, org_model=org_model)
+            if not allowed:
+                _audit_denied(name, norm, reason, log_file, audit,
+                              entry="mask_report")
+        found = lookup(name, backends=chain, environ=environ) \
+            if allowed else None
+        item = {
             "present": found is not None,
             "source": found.source if found else "",
             "source_label": SOURCE_LABELS.get(found.source, "") if found else "",
@@ -385,19 +600,40 @@ def mask_report(names=None, backends=None, environ: dict | None = None) -> dict:
                 for b in chain
             ],
         }
+        if actor is not None:
+            item["allowed"] = bool(allowed)
+            if not allowed:
+                item["reason"] = reason
+        report[spec.env] = item
     return report
 
 
-def load_into_environ(names=None, environ=None, backends=None) -> list[str]:
+def load_into_environ(names=None, environ=None, backends=None, *,
+                      actor=None, scope_path: str | Path | None = None,
+                      org_model: dict | None = None,
+                      log_file: str | Path = "beacon.log",
+                      audit: bool = True) -> list[str]:
     """把解析到的凭据补进进程环境（已存在的不覆盖），返回实际写入的变量名。
 
     这是「会话 env 不够」问题的收口点：preflight / harness_client / lightmem
     客户端都只认环境变量，启动时调一次本函数，凭据管理器里的值就自动就位。
+    T-1080：传 actor 时只加载作用域允许的凭据（岗位不匹配的跳过并审计）。
     """
     target_env = environ if environ is not None else os.environ
+    selected = list(names or DEFAULT_NAMES)
+    if actor is None:
+        _audit_deprecated("load_into_environ",
+                          selected[0] if selected else "", log_file, audit)
     loaded: list[str] = []
-    for name in list(names or DEFAULT_NAMES):
+    for name in selected:
         spec = spec_for(name)
+        if actor is not None:
+            allowed, reason, norm = scope_allows(
+                name, actor, scope_path=scope_path, org_model=org_model)
+            if not allowed:
+                _audit_denied(name, norm, reason, log_file, audit,
+                              entry="load_into_environ")
+                continue
         if str(target_env.get(spec.env) or ""):
             continue
         found = lookup(name, backends=backends, environ=target_env)
@@ -412,7 +648,11 @@ def format_report(report: dict) -> str:
     lines = ["灯台值守凭据（脱敏：只报来源与长度）"]
     unavailable: list[str] = []
     for env_name, item in report.items():
-        if item.get("present"):
+        if item.get("allowed") is False:
+            lines.append(
+                f"  [DENY] {env_name:<26} 当前岗位/角色无权"
+                f"（{item.get('reason', '')}）")
+        elif item.get("present"):
             lines.append(
                 f"  [OK  ] {env_name:<26} 长度 {item.get('length', 0):<4} "
                 f"来源 {item.get('source_label') or item.get('source')}")
@@ -442,12 +682,24 @@ def main(argv: list[str] | None = None) -> int:
                         help="逗号分隔的凭据名（默认 lightmem_token,harness_token）")
     parser.add_argument("--load", action="store_true",
                         help="把解析到的值补进当前进程环境（不打印值）")
+    parser.add_argument("--actor", default="",
+                        help="按岗位收窄的 actor：成员 id 或 JSON（id/org/team/position/role）")
+    parser.add_argument("--scope", default="",
+                        help="凭据作用域配置路径（默认 config/credential_scope.yaml）")
     args = parser.parse_args(argv)
 
+    actor = None
+    if args.actor:
+        raw_actor = args.actor.strip()
+        if raw_actor.startswith("{"):
+            actor = json.loads(raw_actor)
+        else:
+            actor = raw_actor
+    scope_path = args.scope or None
     names = [n.strip() for n in args.names.split(",") if n.strip()] or None
     if args.load:
-        loaded = load_into_environ(names)
-        report = mask_report(names)
+        loaded = load_into_environ(names, actor=actor, scope_path=scope_path)
+        report = mask_report(names, actor=actor, scope_path=scope_path)
         if args.json:
             print(json.dumps({"loaded": loaded, "report": report},
                              ensure_ascii=False, indent=2))
@@ -456,9 +708,9 @@ def main(argv: list[str] | None = None) -> int:
             print("已补进进程环境：" + (", ".join(loaded) or "无（均已存在）"))
         return 0
 
-    report = mask_report(names)
-    ok = all(item.get("present") for key, item in report.items()
-             if key != "backends")
+    report = mask_report(names, actor=actor, scope_path=scope_path)
+    ok = all(item.get("present") and item.get("allowed", True)
+             for key, item in report.items() if key != "backends")
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
