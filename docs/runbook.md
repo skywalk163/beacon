@@ -597,6 +597,52 @@ python scripts/verify_streak.py reports --nights 3 --drill-date 2026-12-19 --jso
 演练夜 **不计入** 连续达标夜（它本来就不该达标），但它在日期链上占位：
 「17 达标 / 18 演练 / 19 达标」= 连续 2 夜达标，不会被误判成断链。
 
+### 7.6 跨日夜观察 SOP（T-1063 / W-4）
+
+正确姿势：**证据由定时器每日自动产，汇总卡分钟级**——不需要人工守 3 天，也不发
+lease>1 天的跨天卡。每天只读观察一次，到 N 夜再发一张分钟级汇总短卡收口。
+
+**每天怎么观察（只读）**
+
+1. 看晨报顶部的「连续值守：X/N 夜」一行（来自 `beacon/report.py` + `streak_status.json`）；
+2. 需要细看夜产物时，在 Windows 值守机仓库根目录运行只读观察脚本（不写文件、不发卡）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\observe_streak.ps1
+powershell -ExecutionPolicy Bypass -File scripts\observe_streak.ps1 -ReportsDir G:\dswork\duan-light-merge\.beacon-data\reports -Json
+```
+
+脚本输出：`reports/night-*` 日期与 verify 状态（`verify_ok` / `zero_human` /
+`zero_gateway`）、当前连续夜数（读 `check_streak.py` 的 `streak_status.json`，缺失时按
+真实产物现算并提示）、缺口日期、被剔除的合成夜（目录名或 `verify_nogateway.json`
+带 `synthetic/fake/mock/fixture/example` 标记均不计入）、达标提示与汇总命令。
+
+若 `streak_status.json` 缺失或落后（提示里会写明），补跑一次轻检查刷新：
+
+```bash
+python scripts/check_streak.py <DATA_ROOT>/reports --nights 3 --json
+```
+
+**到 N 夜时怎么收口（汇总短卡）**
+
+观察脚本输出 `达标提示：已连续 N/N 夜达标` 时：
+
+1. 发一张**分钟级汇总短卡**（租约小时级，绝不发跨天卡），卡内 verify 只需：
+
+```bash
+python scripts/verify_streak.py <DATA_ROOT>/reports --nights N --json   # rc=0 收口
+```
+
+2. 观察脚本**只提示命令、不自动发卡**——是否发卡、何时发卡由人 / total lead 决定；
+3. 若未达标或出现缺口日期（`缺口提示：缺少 YYYY-MM-DD`）：如实保留缺口与
+   `streak_status.json` 的 `reasons`，等待 `BeaconNightly` 下一夜自动补证，不手工伪造。
+
+**边界（不要做）**
+
+- 不用 sleep/poll 等两夜（那会变成跨天卡）；不手工伪造 12-19/12-20 产物；
+- `observe_streak.ps1` 是只读脚本：不写 state、不改 status、不调用 hive 写接口；
+- 合成 fixture 目录永远不计入连续达标，也不要入库 `reports/night-*`。
+
 ### 7.5 验证记录（真产物逐条可核，合成 fixture 单独标注）
 
 | 日期 | 环境 | 内容 | 结果 | 证据 |
