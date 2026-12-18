@@ -521,11 +521,12 @@ BeaconNightly` 后按第 6 章核对产物，不得用合成 fixture 冒充。
 ## 7. 连续值守稳定性与误拆率（T-1021）
 
 一夜成功可能是偶然。`scripts/verify_streak.py` 汇总最近 N 夜（默认 3）产物，
-给出三个可核验的结论：
+给出四个可核验的结论：连续达标夜数（按日历连续）、误拆率、幂等、断网演练/恢复。
 
 ```bash
 python scripts/verify_streak.py reports --nights 3 --json
-# rc=0 通过；1 未通过；2 目录不存在/没有夜跑产物
+python scripts/verify_streak.py reports --nights 3 --drill-date 2026-12-19 --json
+# rc=0 通过；1 未通过；2 目录不存在/没有夜跑产物/参数非法
 ```
 
 ### 7.1 达标夜数
@@ -536,7 +537,11 @@ python scripts/verify_streak.py reports --nights 3 --json
 - `zero_human.ok=true`（除分解人审外零人工）；
 - `gateway_used` 为空（`run_night.json` / `verify_nogateway.json`）。
 
-`streak` 从最新一夜往前数连续达标数；要求 `streak >= --nights`。
+`streak` 从最新一夜往回 **逐日** 数连续达标数；要求 `streak >= --nights`。
+
+「连续」按日历判：`night-2026-12-15` 与 `night-2026-12-17` 之间缺 16 日即断链
+（`night_dates_not_consecutive`），不会把「隔天各成功一次」算成连续 3 夜。
+断网演练夜（`--drill-date`）占位但不计数，见 7.4。
 
 ### 7.2 自动分解误拆率（口径固定，不许事后调阈值）
 
@@ -558,12 +563,79 @@ misdecompose_rate = healed / (auto_published + escalated + healed)
 
 任一命中即 `idempotency.ok=false`，整卡验收不通过。
 
-### 7.4 验证记录
+### 7.4 断网恢复演练（T-1048）
 
-| 日期 | 夜数 | streak | 误拆率 | 幂等 | 结论 |
-|---|---|---|---|---|---|
-| 2026-12-17 | 0 | — | — | — | **未执行真 3 夜**：本会话为 Linux 开发机，无 lightharness/Windows 值守环境；合成 fixture 已覆盖口径（tests/test_streak.py 10 例） |
+目的：证明外部依赖断掉时「宁可不发卡，也不误拆」，并且恢复后能自己爬起来。
+只改 **一个夜跑环境变量**，不动生产配置、不停生产服务。
 
-真 3 夜必须在 Windows 值守机按第 6 章连续触发（或复用 3 个不同日期的
-`reports/night-*` 真产物），`verify_streak.py` rc=0 后回填上表；mock/合成夜跑
-不得计入连续达标。
+步骤（值守机执行）：
+
+1. 把夜跑进程的 LLM 入口指到死端口（等价于停 8326）：
+   `set BEACON_LLM_URL=http://127.0.0.1:1/v1`（PowerShell：`$env:BEACON_LLM_URL=...`）；
+2. 真触发 `BeaconNightly`（或 `sh scripts/run_night.sh`），等它退出。
+   预期：`preflight` 判红 → `run_night.sh` **拒绝启动夜跑** → 不发卡、不写 memory
+   → 告警落到数据根 `alerts.jsonl`（脱敏，不含令牌本体）；
+3. 恢复：`BEACON_LLM_URL` 改回 `http://127.0.0.1:8326/v1`（或重启网关），
+   确认 `beacon preflight` 回到 6/6，再触发下一夜；
+4. 验收时把演练夜显式声明出来（既不许它冒充达标夜，也不许它被静默放过）：
+
+```bash
+python scripts/verify_streak.py reports --nights 3 --drill-date 2026-12-19 --json
+```
+
+判据（全部满足才算演练通过，任一不满足即 rc=1）：
+
+| 判据 | 读取字段 | 期望 |
+|---|---|---|
+| 预检真红 | `preflight.json.ok` | `false` |
+| 不误拆 | `orchestrator_state.json.published` | 0 条 |
+| 不沉淀 | `lightmem_records.json.memories` | 0 条 |
+| 告警真发 | `alerts.jsonl` | ≥1 条，`ts` 属于本次演练（早于夜跑日期 1 天以上判 `drill_alert_stale`） |
+| 告警脱敏 | 告警正文 | 不含 `Bearer <令牌>`、`sk-*`、`token=…` 赋值 |
+| 恢复验证 | 演练次日目录 | 存在且 `qualifies=true`，否则 `drill_recovery_night_missing/not_qualified` |
+
+演练夜 **不计入** 连续达标夜（它本来就不该达标），但它在日期链上占位：
+「17 达标 / 18 演练 / 19 达标」= 连续 2 夜达标，不会被误判成断链。
+
+### 7.5 验证记录（真产物逐条可核，合成 fixture 单独标注）
+
+| 日期 | 环境 | 内容 | 结果 | 证据 |
+|---|---|---|---|---|
+| 2026-12-18 | win10 值守机（生产） | 真夜跑 `night-2026-12-18`（T-1047 收口） | `verify ok`、零网关、零人工、5 卡全收口 | `G:\dswork\duan-light-merge\.beacon-data\reports\night-2026-12-18\`（第 6.3.4 节） |
+| 2026-12-19 | win10 值守机（生产） | 第 2 夜 | **待跑**（本卡交付时日历未到） | — |
+| 2026-12-20 | win10 值守机（生产） | 第 3 夜 | **待跑**（本卡交付时日历未到） | — |
+| 2026-12-18 | fb98（非生产数据根） | 断网演练：`BEACON_LLM_URL=http://127.0.0.1:1/v1` | preflight 红、0 发卡、0 沉淀、告警 1 条（脱敏） | 见下 |
+| 2026-12-18 | 任意开发机 | 合成 fixture：`tests/test_streak_live.py`（24 例）+ `tests/test_streak.py`（10 例） | 全绿（`python -m pytest -q tests/test_streak_live.py`） | 只覆盖口径，**不计入**真连续达标 |
+
+**断网演练原文（2026-12-18 05:52Z，fb98 非生产数据根）**
+
+```text
+[run_night] preflight 未通过（rc=1），拒绝启动夜跑。
+preflight 检查：llm_gateway 不可达（Connection refused，死端口）、
+                lightharness 不可达、hive 调用超时
+产物：preflight.json（ok=false）、credentials.json、preflight.err；
+      orchestrator_state.json / run_night.json 未生成（0 发卡、0 memory）
+alerts.jsonl（1 条，脱敏）：
+{"ts": "2026-12-18T05:52:42Z", "kind": "alert", "level": "error",
+ "title": "beacon preflight 未通过，夜跑未启动",
+ "message": "preflight rc=1；详见 <data>/reports/night-2026-12-18-drill/preflight.json",
+ "idempotency_key": "33f0ae369850ff89"}
+```
+
+对这套真产物跑验收器：
+`python scripts/verify_streak.py <data>/reports --nights 1 --drill-date 2026-12-18 --json`
+→ `drill.nights[0].ok=true`（预检红 / 0 发卡 / 0 沉淀 / 告警 1 条且脱敏），
+`drill.reasons=["drill_recovery_night_missing:2026-12-18->2026-12-19"]`，rc=1
+（恢复夜尚未发生，如实判红，不补假目录）。
+
+**未完成的真证据（不硬凑，写在这里）**
+
+- **连续 3 夜**：仓库内与 fb98 上只有 `night-2026-12-18` 一夜真产物；
+  12-19、12-20 是未来日历夜，本卡 180 分钟预算内不可能产出。
+  真 `verify_streak.py reports --nights 3 --json` 的 rc=0 必须等这两夜在
+  win10 值守机跑完后回填本表——合成目录一律不得入库（`tests/test_streak_live.py`
+  的 `test_repo_reports_has_no_committed_fake_night_dirs` 会拦）。
+- **恢复夜**：同样受日历约束。本次演练只证明了「断网夜不误拆 + 告警真发」，
+  「恢复后下一夜自动成功」要等 12-19 夜跑补证。
+- 本机（fb98）无法直连 win10 的 `G:\` 数据根，未复制 Windows 夜跑产物；
+  上表 12-18 一行引用第 6.3.4 节的真触发记录，不是本机重跑。
