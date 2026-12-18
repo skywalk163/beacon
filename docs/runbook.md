@@ -130,10 +130,73 @@ python -m beacon.alert --level error --title "run-night 失败" --message "exit 
 ```
 
 - 本地通道：追加 `alerts.jsonl`（`level/title/message/details/ts`）并写 `beacon.log`（`action=alert`）。
-- webhook：仅当 `BEACON_ALERT_WEBHOOK` 已配置时 POST；token 走 `BEACON_ALERT_TOKEN`
-  （兼容 `BEACON_ALERT_WEBHOOK_TOKEN`）加到 `Authorization: Bearer`。
-- webhook 发送失败**不抛异常**：返回 `webhook.status=failed`，`beacon.log` 写
-  `alert.webhook_failed`（`level=error`，token 与 query 已脱敏）。
+- webhook：仅当 `BEACON_ALERT_WEBHOOK` 已配置时 POST；token 走 `BEACON_ALERT_WEBHOOK_TOKEN`
+  （兼容 `BEACON_ALERT_TOKEN`）加到 `Authorization: Bearer`（飞书通道同时用作签名 secret）。
+- webhook 发送失败**不抛异常**：默认最多 3 次重试（指数退避），每次失败写
+  `alert.webhook_retry`，最终失败写 `alert.webhook_failed`（`level=error`，token、URL query
+  与路径密钥已脱敏为 `***`）；本地 `alerts.jsonl` 始终落盘兜底。
+
+#### 3.1.1 外部通道配置（飞书 / 企微，T-1050）
+
+告警默认落 `alerts.jsonl` + `beacon.log`（文件通道兜底永不丢）；配置以下环境变量后，
+同一条告警会再**真 POST** 到外部群机器人：
+
+| 环境变量 | 必填 | 说明 |
+|---|---|---|
+| `BEACON_ALERT_WEBHOOK` | 是 | 群机器人 webhook URL；只放环境变量/值守凭据，不写进仓、文档或日志 |
+| `BEACON_ALERT_WEBHOOK_TOKEN` | 否 | 通道 token/飞书签名 secret（兼容 `BEACON_ALERT_TOKEN`）；只走 `Authorization: Bearer` 与飞书 `sign`，**不进消息体、不进日志** |
+| `BEACON_ALERT_WEBHOOK_PROVIDER` | 否 | `auto`（默认，按 URL 识别）/ `feishu` / `wecom` / `generic` |
+
+- **飞书自定义机器人**：URL 形如 `https://open.feishu.cn/open-apis/bot/v2/hook/<hook-token>`，
+  自动识别为 `feishu`；发 `msg_type=interactive` 消息卡片（critical 红色标题，正文含描述、
+  建议动作、幂等键与时间；配置 token 时附带 `timestamp`+`sign` 签名，不暴露 secret）。
+- **企业微信群机器人**：URL 形如
+  `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>`，自动识别为 `wecom`；
+  发 `msgtype=markdown` 消息。`key` 只在 URL query 中，日志只记录脱敏后的
+  `https://qyapi.weixin.qq.com/cgi-bin/webhook/send`。
+- **旧通道/兜底**：`generic` 消息体仍是 `type=beacon-alert` JSON（向后兼容）。
+- **去重**：同一幂等键在去重窗口（默认 60 分钟）内不会重复 POST；不同幂等键逐条送达。
+
+配置示例（占位符，切勿把真实 URL/token 写进仓）：
+
+```powershell
+$env:BEACON_ALERT_WEBHOOK = "https://open.feishu.cn/open-apis/bot/v2/hook/<hook-token>"
+$env:BEACON_ALERT_WEBHOOK_TOKEN = "<sign-secret>"
+$env:BEACON_ALERT_WEBHOOK_PROVIDER = "feishu"   # 企微改为 wecom
+```
+
+```sh
+export BEACON_ALERT_WEBHOOK="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>"
+export BEACON_ALERT_WEBHOOK_TOKEN="<optional-token>"
+export BEACON_ALERT_WEBHOOK_PROVIDER="wecom"
+```
+
+#### 3.1.2 换 token / secret 后如何复验
+
+1. 更新进程环境变量或值守凭据里的 `BEACON_ALERT_WEBHOOK` / `BEACON_ALERT_WEBHOOK_TOKEN`
+   （token 不进仓、不落盘明文）。
+2. **离线协议验收**（本地 `http.server` 起飞书/企微兼容接收端，真实网络 POST，覆盖送达、
+   到达率、去重、脱敏、失败重试）：
+   ```sh
+   python -m pytest -q tests/test_alert_delivery.py
+   ```
+   全绿表示协议格式、token 脱敏和重试链路正常。
+3. **真通道冒烟**（会向群里发一条 critical 测试告警，用唯一幂等键避免被去重）：
+   ```sh
+   python -m beacon.alert --level critical --title "告警通道复验"      --message "token 轮换后复验" --idempotency-key "verify-$(date +%Y%m%d%H%M%S)"      --alerts-path reports/webhook_verify/alerts.jsonl      --log-file reports/webhook_verify/beacon.log
+   ```
+   PowerShell 把 `--idempotency-key` 换成 `verify-202612180001` 这类固定唯一值。
+4. 核对四件事：
+   - 群里收到 critical 卡片/消息（标题、描述、建议动作齐全）；
+   - 命令输出 `webhook.status=sent`（或 `ok`）、`webhook.http_status=200`、`webhook.attempts=1`、
+     `webhook.provider` 与预期通道一致；
+   - `reports/webhook_verify/beacon.log` 有 `alert.webhook_sent`，且日志中搜不到 token/secret
+     或 URL query（飞书路径末段应为 `/***`，企微只到 `/cgi-bin/webhook/send`）；
+   - 失败时看 `alert.webhook_failed` / `alert.webhook_retry` 的 `http_status` 与 `error`
+     （已脱敏），确认 `BEACON_ALERT_WEBHOOK_PROVIDER` 与 URL 匹配、机器人仍在群里。
+5. **到达率核对**：用 N 个不同幂等键连发 N 条，接收端/群内应收到 N 条（到达率 100%）；
+   重复同一幂等键计数不增。离线验收见
+   `tests/test_alert_delivery.py::test_arrival_rate_and_duplicate_key_dedup`。
 
 ### 3.2 Windows 计划任务（`scripts/scheduler_setup.ps1`）
 
@@ -221,7 +284,7 @@ Get-Content "reports\night-$d\credentials.json"   # 脱敏：来源应是 creden
 | preflight `token=缺失` | `install_credentials.ps1 -Action Status` | 凭据未装/被吊销：重装后重触发 |
 | 预检服务不可达 | `preflight.json` 的 `probes[].target` | 服务侧问题，修好再触发 |
 | 夜跑 rc≠0 | `run_night.log` / `beacon.log` | 按日志定位；开新卡修，不降低验收口径 |
-| 告警没发出 | `alerts.jsonl` / `BEACON_ALERT_WEBHOOK` | 检查告警通道配置 |
+| 告警没发出 | `alerts.jsonl` / `beacon.log` 的 `alert.webhook_failed` / `BEACON_ALERT_WEBHOOK` | 按 3.1.1 核对通道配置与 `BEACON_ALERT_WEBHOOK_PROVIDER`，按 3.1.2 换 token 复验 |
 
 ### 6.3 验证记录
 

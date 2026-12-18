@@ -18,13 +18,17 @@ T-1020 升级（告警要让人 5 分钟内能判断）：
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import hmac
 import json
 import os
 import sys
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from . import log as log_mod
 
@@ -32,6 +36,22 @@ DEFAULT_ALERTS_PATH = "alerts.jsonl"
 LEVELS = ("info", "warning", "error", "critical")
 DEFAULT_DEDUP_WINDOW_MINUTES = 60
 CRITICAL_AFTER_NIGHTS = 2
+
+# 外部告警通道（T-1050）：
+# - feishu：飞书自定义机器人 interactive 卡片（可选签名校验用 TOKEN 当 secret）；
+# - wecom ：企业微信群机器人 markdown 消息（key 在 URL query，绝不进 body/日志）；
+# - generic：兼容旧版 beacon-alert JSON（默认，未知 URL 时使用）。
+WEBHOOK_PROVIDERS = ("auto", "generic", "feishu", "wecom")
+WEBHOOK_MAX_ATTEMPTS = 3
+WEBHOOK_RETRY_BACKOFF_SECONDS = 0.2
+FEISHU_TEMPLATES = {
+    "critical": "red",
+    "error": "orange",
+    "warning": "yellow",
+    "info": "blue",
+}
+_SAFE_URL_TAILS = {"hook", "send", "webhook", "alert", "notify", "v2", "bot",
+                   "open-apis", "messages", "cards"}
 
 # 建议动作库：key = kind
 ACTION_LIBRARY: dict[str, list[str]] = {
@@ -72,11 +92,36 @@ def _now_iso(now=None) -> str:
 
 
 def _safe_url(url: str) -> str:
+    """脱敏 URL：去 query/fragment，并把疑似密钥的末段路径替换成 ***。
+
+    飞书机器人把 webhook token 放在路径末段（/open-apis/bot/v2/hook/<token>），
+    企微把 key 放在 query（?key=<secret>），两者都不能进日志。
+    """
     try:
         parts = urlsplit(str(url))
-        return f"{parts.scheme}://{parts.netloc}{parts.path}"
     except ValueError:
         return ""
+    segments = [seg for seg in (parts.path or "").split("/") if seg]
+    if segments and segments[-1] not in _SAFE_URL_TAILS:
+        segments[-1] = "***"
+    safe_path = ("/" + "/".join(segments)) if segments else ""
+    return f"{parts.scheme}://{parts.netloc}{safe_path}"
+
+
+def _url_secrets(url: str) -> list[str]:
+    """URL 里可能携带的密钥片段（query 值 + 非固定末段路径），用于日志/报错擦除。"""
+    out: list[str] = []
+    try:
+        parts = urlsplit(str(url))
+    except ValueError:
+        return out
+    for _, value in parse_qsl(parts.query, keep_blank_values=False):
+        if len(value) >= 4:
+            out.append(value)
+    segments = [seg for seg in (parts.path or "").split("/") if seg]
+    if segments and len(segments[-1]) >= 8 and segments[-1] not in _SAFE_URL_TAILS:
+        out.append(segments[-1])
+    return out
 
 
 def _secret_values() -> list[str]:
@@ -89,10 +134,17 @@ def _secret_values() -> list[str]:
     return values
 
 
-def _sanitize(text: str, token: str = "") -> str:
+def _sanitize(text: str, token: str = "", url: str = "") -> str:
     s = str(text or "")
     if token:
         s = s.replace(token, "***")
+    if url:
+        safe = _safe_url(url)
+        if safe and str(url) != safe:
+            s = s.replace(str(url), safe)
+        for secret in _url_secrets(url):
+            if secret and secret in s:
+                s = s.replace(secret, "***")
     for secret in _secret_values():
         if secret and secret in s:
             s = s.replace(secret, "***")
@@ -176,6 +228,183 @@ def default_actions(kind: str, *, level: str = "error",
     return actions
 
 
+def _normalize_provider(provider: str | None = None, url: str = "") -> str:
+    """解析外部通道协议：显式参数/环境变量优先，其次按 URL 特征自动识别。"""
+    explicit = (provider if provider is not None else
+                os.environ.get("BEACON_ALERT_WEBHOOK_PROVIDER", "")).strip().lower()
+    aliases = {
+        "feishu": "feishu", "lark": "feishu",
+        "wecom": "wecom", "weixin": "wecom", "wechat": "wecom",
+        "qyapi": "wecom", "wecom-bot": "wecom", "wecom_bot": "wecom",
+        "generic": "generic", "json": "generic", "beacon": "generic",
+        "default": "generic",
+    }
+    if explicit and explicit != "auto":
+        if explicit in aliases:
+            return aliases[explicit]
+    low = str(url or "").lower()
+    if any(k in low for k in ("open.feishu.cn", "/bot/v2/hook", "feishu",
+                              "lark")):
+        return "feishu"
+    if any(k in low for k in ("qyapi.weixin.qq.com", "/cgi-bin/webhook/send",
+                              "wecom", "weixin", "wechat")):
+        return "wecom"
+    return "generic"
+
+
+def detect_webhook_provider(url: str = "", provider: str | None = None) -> str:
+    """公开别名：给测试/CLI 核对 URL 会被识别成哪种协议。"""
+    return _normalize_provider(provider, url)
+
+
+def _feishu_payload(record: dict) -> dict:
+    level = str(record.get("level") or "error").lower()
+    title = str(record.get("title") or "")
+    message = str(record.get("message") or "")
+    actions = list(record.get("actions") or [])
+    key = str(record.get("idempotency_key") or "")
+    ts = str(record.get("ts") or "")
+    elements: list[dict] = []
+    lines = [message or "（无详情）"]
+    details = record.get("details")
+    if details:
+        try:
+            lines.append("```json\n" +
+                         json.dumps(details, ensure_ascii=False)[:1200] + "\n```")
+        except (TypeError, ValueError):
+            pass
+    elements.append({
+        "tag": "div",
+        "text": {"tag": "lark_md", "content": "\n".join(lines)[:3000]},
+    })
+    if actions:
+        action_text = "**建议动作**\n" + "\n".join(f"- {a}" for a in actions)
+        elements.append({
+            "tag": "div",
+            "text": {"tag": "lark_md", "content": action_text[:2000]},
+        })
+    footer = f"级别: {level} · ID: {key} · 时间: {ts}"
+    elements.append({
+        "tag": "note",
+        "elements": [{"tag": "plain_text", "content": footer[:500]}],
+    })
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "config": {"wide_screen_mode": True},
+            "header": {
+                "template": FEISHU_TEMPLATES.get(level, "orange"),
+                "title": {
+                    "tag": "plain_text",
+                    "content": f"【{level.upper()}】{title}"[:200],
+                },
+            },
+            "elements": elements,
+        },
+    }
+
+
+def _apply_feishu_sign(payload: dict, token: str) -> dict:
+    """飞书自定义机器人签名：body 只放 timestamp/sign，不放 secret 明文。"""
+    if not token:
+        return payload
+    timestamp = str(int(time.time()))
+    string_to_sign = f"{timestamp}\n{token}"
+    digest = hmac.new(string_to_sign.encode("utf-8"),
+                      digestmod=hashlib.sha256).digest()
+    payload["timestamp"] = timestamp
+    payload["sign"] = base64.b64encode(digest).decode("utf-8")
+    return payload
+
+
+def _wecom_payload(record: dict) -> dict:
+    level = str(record.get("level") or "error").lower()
+    title = str(record.get("title") or "")
+    message = str(record.get("message") or "")
+    actions = list(record.get("actions") or [])
+    key = str(record.get("idempotency_key") or "")
+    ts = str(record.get("ts") or "")
+    lines = [f"### 【{level.upper()}】{title}",
+             f"> {message or '（无详情）'}"]
+    if actions:
+        lines.append("**建议动作**")
+        lines.extend(f"- {a}" for a in actions)
+    links = record.get("snapshot_links") or {}
+    if links:
+        lines.append("**现场快照**")
+        for kind, value in links.items():
+            path = value.get("path") if isinstance(value, dict) else value
+            lines.append(f"- {kind}: {path}")
+    lines.append(
+        f'<font color="comment">级别: {level} · ID: {key} · 时间: {ts}</font>')
+    content = "\n".join(lines)
+    if len(content.encode("utf-8")) > 4000:
+        content = (content.encode("utf-8")[:3900]
+                   .decode("utf-8", "ignore") + "\n…")
+    return {"msgtype": "markdown", "markdown": {"content": content}}
+
+
+def build_webhook_payload(record: dict, provider: str = "generic",
+                          token: str = "") -> dict:
+    """按通道协议构造消息体；任何协议都不把 token 写进 body。"""
+    provider = _normalize_provider(provider)
+    if provider == "feishu":
+        payload = _feishu_payload(record)
+        if token:
+            _apply_feishu_sign(payload, token)
+        return payload
+    if provider == "wecom":
+        return _wecom_payload(record)
+    payload = dict(record)
+    payload["type"] = "beacon-alert"
+    return payload
+
+
+def _scrub_body(body_text: str, token: str = "", url: str = "") -> str:
+    """最后一道兜底：序列化后的消息体里也不允许出现 token / URL 密钥。"""
+    s = body_text
+    if token:
+        escaped = json.dumps(token, ensure_ascii=False)[1:-1]
+        if escaped and escaped != token:
+            s = s.replace(escaped, "***")
+        s = s.replace(token, "***")
+    if url:
+        for secret in _url_secrets(url):
+            if not secret:
+                continue
+            escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
+            if escaped and escaped != secret:
+                s = s.replace(escaped, "***")
+            s = s.replace(secret, "***")
+    return s
+
+
+def _parse_response_body(raw: str) -> dict:
+    if not raw or not str(raw).strip():
+        return {"status": "sent"}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return {"status": "sent"}
+    if not isinstance(parsed, dict):
+        return {"status": "sent"}
+    return parsed
+
+
+def _provider_response_error(provider: str, parsed: dict) -> str:
+    if provider == "feishu":
+        code = parsed.get("code", parsed.get("StatusCode"))
+        if code not in (None, 0, "0"):
+            msg = parsed.get("msg") or parsed.get("StatusMessage") or ""
+            return f"feishu code={code} {msg}".strip()
+    elif provider == "wecom":
+        errcode = parsed.get("errcode")
+        if errcode not in (None, 0, "0"):
+            return (f"wecom errcode={errcode} "
+                    f"{parsed.get('errmsg') or ''}").strip()
+    return ""
+
+
 def idempotency_key_for(title: str, level: str, day: str = "",
                         now=None) -> str:
     day = day or _now(now).strftime("%Y-%m-%d")
@@ -216,6 +445,9 @@ def send_alert(level: str, title: str, message: str = "", *,
                log_file: str | Path = "beacon.log",
                webhook_url: str | None = None,
                webhook_token: str | None = None,
+               webhook_provider: str | None = None,
+               webhook_max_attempts: int = WEBHOOK_MAX_ATTEMPTS,
+               webhook_retry_backoff: float = WEBHOOK_RETRY_BACKOFF_SECONDS,
                opener=None,
                kind: str = "night",
                snapshot_links: dict | None = None,
@@ -232,12 +464,20 @@ def send_alert(level: str, title: str, message: str = "", *,
     """
     base_level = str(level or "error").lower()
     effective = escalate_level(base_level, consecutive_failures, circuit_open)
-    title = _sanitize(title)
-    message = _sanitize(message)
+    raw_url = webhook_url if webhook_url is not None else \
+        os.environ.get("BEACON_ALERT_WEBHOOK", "")
+    url = str(raw_url or "").strip()
+    token = webhook_token if webhook_token is not None else (
+        os.environ.get("BEACON_ALERT_TOKEN")
+        or os.environ.get("BEACON_ALERT_WEBHOOK_TOKEN", ""))
+    token = str(token or "")
+    title = _sanitize(title, token, url)
+    message = _sanitize(message, token, url)
     links = snapshot_links if snapshot_links is not None \
         else _discover_snapshot_links(root=root)
     actions = list(actions) if actions is not None \
         else default_actions(kind, level=effective, circuit_open=circuit_open)
+    actions = [_sanitize(a, token, url) for a in actions]
     key = str(idempotency_key or idempotency_key_for(title, effective,
                                                      now=now))
 
@@ -291,44 +531,96 @@ def send_alert(level: str, title: str, message: str = "", *,
         pass
 
     webhook_result = None
-    url = webhook_url if webhook_url is not None else \
-        os.environ.get("BEACON_ALERT_WEBHOOK", "")
-    token = webhook_token if webhook_token is not None else (
-        os.environ.get("BEACON_ALERT_TOKEN")
-        or os.environ.get("BEACON_ALERT_WEBHOOK_TOKEN", ""))
     if url:
-        import urllib.request
-        payload = dict(record)
-        payload["type"] = "beacon-alert"
-        req = urllib.request.Request(
-            url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST")
+        provider = _normalize_provider(webhook_provider, url)
+        payload = build_webhook_payload(record, provider, token=token)
+        body_text = _scrub_body(
+            json.dumps(payload, ensure_ascii=False), token=token, url=url)
+        body_bytes = body_text.encode("utf-8")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
         if token:
-            req.add_header("Authorization", f"Bearer {token}")
+            headers["Authorization"] = f"Bearer {token}"
+        max_attempts = max(1, int(webhook_max_attempts or 1))
+        backoff = max(0.0, float(webhook_retry_backoff or 0.0))
         open_fn = opener or urllib.request.urlopen
-        try:
-            with open_fn(req, timeout=10) as resp:
-                raw = resp.read().decode("utf-8") if resp.read else ""
-                try:
-                    parsed = json.loads(raw) if raw else {"status": "sent"}
-                except (ValueError, TypeError):
-                    parsed = {"status": "sent"}
-                if not isinstance(parsed, dict):
-                    parsed = {"status": "sent"}
+        last_error = ""
+        last_code = None
+        last_http_status = None
+        parsed: dict = {}
+        attempts = 0
+        for attempt in range(1, max_attempts + 1):
+            attempts = attempt
+            attempt_status = None
+            try:
+                req = urllib.request.Request(url, data=body_bytes,
+                                             headers=headers, method="POST")
+                with open_fn(req, timeout=10) as resp:
+                    attempt_status = getattr(resp, "status", None)
+                    if attempt_status is None:
+                        getcode = getattr(resp, "getcode", None)
+                        attempt_status = (getcode()
+                                          if callable(getcode) else None)
+                    read = getattr(resp, "read", None)
+                    raw = (read().decode("utf-8", errors="replace")
+                           if callable(read) else "")
+                parsed = _parse_response_body(raw)
+                if attempt_status is not None and int(attempt_status) >= 400:
+                    last_http_status = attempt_status
+                    raise RuntimeError(f"HTTP {attempt_status}")
+                provider_error = _provider_response_error(provider, parsed)
+                if provider_error:
+                    last_http_status = attempt_status
+                    raise RuntimeError(provider_error)
                 parsed.setdefault("status", "sent")
-            webhook_result = parsed
-            log_mod.audit(log_file, "alert.webhook_sent",
-                          url=_safe_url(url),
-                          status=webhook_result.get("status"))
-        except Exception as exc:  # noqa: BLE001 - 告警通道失败绝不抛
-            code = getattr(exc, "code", None)
-            error = _sanitize(f"{type(exc).__name__}: {exc}", token)
-            webhook_result = {"status": "failed", "error": error,
-                              "code": code}
+                last_http_status = attempt_status
+                last_error = ""
+                break
+            except Exception as exc:  # noqa: BLE001 - 告警通道失败绝不抛
+                code = getattr(exc, "code", None)
+                last_code = code if code is not None else last_code
+                if code is not None and attempt_status is None:
+                    attempt_status = code
+                last_http_status = attempt_status if attempt_status is not None \
+                    else last_http_status
+                last_error = _sanitize(
+                    f"{type(exc).__name__}: {exc}", token, url)
+                if attempt < max_attempts:
+                    if backoff:
+                        time.sleep(backoff * (2 ** (attempt - 1)))
+                    try:
+                        log_mod.audit(log_file, "alert.webhook_retry",
+                                      level="warning", url=_safe_url(url),
+                                      provider=provider, attempt=attempt,
+                                      status=code, error=last_error)
+                    except OSError:
+                        pass
+        if not last_error:
+            webhook_result = dict(parsed)
+            webhook_result.setdefault("status", "sent")
+            webhook_result["provider"] = provider
+            webhook_result["attempts"] = attempts
+            if last_http_status is not None:
+                webhook_result["http_status"] = last_http_status
+            try:
+                log_mod.audit(log_file, "alert.webhook_sent",
+                              url=_safe_url(url), provider=provider,
+                              status=webhook_result.get("status"),
+                              http_status=last_http_status,
+                              attempts=attempts)
+            except OSError:
+                pass
+        else:
+            webhook_result = {"status": "failed", "error": last_error,
+                              "code": last_code, "provider": provider,
+                              "attempts": attempts}
+            if last_http_status is not None:
+                webhook_result["http_status"] = last_http_status
             try:
                 log_mod.audit(log_file, "alert.webhook_failed", level="error",
-                              url=_safe_url(url), status=code, error=error)
+                              url=_safe_url(url), provider=provider,
+                              status=last_code,
+                              http_status=last_http_status,
+                              attempts=attempts, error=last_error)
             except OSError:
                 pass
     return {"alert": record, "local_ok": local_ok,
@@ -394,6 +686,9 @@ def main(argv: list[str] | None = None) -> int:
                         default=DEFAULT_DEDUP_WINDOW_MINUTES)
     parser.add_argument("--alerts-path", default=DEFAULT_ALERTS_PATH)
     parser.add_argument("--log-file", default="beacon.log")
+    parser.add_argument("--provider", default=None,
+                        help="外部告警通道协议：auto/feishu/wecom/generic"
+                             "（默认读 BEACON_ALERT_WEBHOOK_PROVIDER 或按 URL 识别）")
     args = parser.parse_args(argv)
 
     links = {}
@@ -409,7 +704,8 @@ def main(argv: list[str] | None = None) -> int:
         circuit_open=bool(args.circuit_open),
         idempotency_key=args.idempotency_key,
         dedup_window_minutes=args.dedup_window_minutes,
-        alerts_path=args.alerts_path, log_file=args.log_file)
+        alerts_path=args.alerts_path, log_file=args.log_file,
+        webhook_provider=args.provider)
     print(json.dumps({"level": result["alert"]["level"],
                       "title": args.title,
                       "local_ok": result["local_ok"],
