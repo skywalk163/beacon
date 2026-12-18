@@ -1,0 +1,114 @@
+# 灯台 Beacon · Agent 身份绑定（V11 · T-1079）
+# 说明：agent 身份 -> 组织/团队/岗位；role 不做硬编码，由 config/org.yaml 的
+# positions.<position>.role 推导（lead -> operator，具备 dispatch 权限）。
+# 无绑定 agent 不得接单/派活（派活器必拒并落审计）。
+version: 1
+defaults:
+  org: default
+  team: default
+  position: lead
+bindings:
+  teleagent-win:
+    org: default
+    team: default
+    position: lead
+  deepseek-win:
+    org: default
+    team: default
+    position: lead
+  fb98-dsh:
+    org: default
+    team: default
+    position: lead
+  codearts-win:
+    org: default
+    team: default
+    position: lead
+  codearts-win11:
+    org: default
+    team: default
+    position: lead
+  deepseek-harness:
+    org: default
+    team: default
+    position: lead
+  doubao-mac:
+    org: default
+    team: default
+    position: lead
+  doubao-win:
+    org: default
+    team: default
+    position: lead
+  doubao-win10:
+    org: default
+    team: default
+    position: lead
+  dumate-win:
+    org: default
+    team: default
+    position: lead
+  fb88-dsh:
+    org: default
+    team: default
+    position: lead
+  fb88-verify:
+    org: default
+    team: default
+    position: lead
+  lightharness-fb98:
+    org: default
+    team: default
+    position: lead
+  loomy:
+    org: default
+    team: default
+    position: lead
+  mac-trae:
+    org: default
+    team: default
+    position: lead
+  raccoon:
+    org: default
+    team: default
+    position: lead
+  raccoon-fb98:
+    org: default
+    team: default
+    position: lead
+  raccoon-ic6:
+    org: default
+    team: default
+    position: lead
+  raccoon-win:
+    org: default
+    team: default
+    position: lead
+  scnet-win:
+    org: default
+    team: default
+    position: lead
+  trae-mac:
+    org: default
+    team: default
+    position: lead
+  trae-win:
+    org: default
+    team: default
+    position: lead
+  workbuddy:
+    org: default
+    team: default
+    position: lead
+  workbuddy-fb98:
+    org: default
+    team: default
+    position: lead
+  workbuddy-win11:
+    org: default
+    team: default
+    position: lead
+  workbuddyai-win:
+    org: default
+    team: default
+    position: lead

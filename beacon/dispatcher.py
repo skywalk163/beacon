@@ -18,6 +18,9 @@ from pathlib import Path
 
 from . import goals as goals_mod
 from . import log as log_mod
+from . import org as org_mod
+from . import permissions as perm_mod
+from . import registry as registry_mod
 
 # 草稿 approval=approved 才进派活器（P0 人审口径）
 APPROVED = "approved"
@@ -39,6 +42,90 @@ def _as_list(value) -> list:
 
 class DispatchError(ValueError):
     """派活失败（草稿非法 / agents 表缺失 / 发布被拒）。"""
+
+
+class DispatchDenied(DispatchError):
+    """派活被拒（agent 未绑定 / 角色无 dispatch 权限）。"""
+
+
+# ---------------------------------------------------------------------------
+# T-1079：派活前身份校验（registry 绑定 + permissions.can 同源决策）
+# ---------------------------------------------------------------------------
+
+def check_dispatch_agent(agent: str | None, draft: dict | None = None, *,
+                         bindings_path=None, hive_dir=None, snapshot_path=None,
+                         root=None, org_model=None, log_file="beacon.log",
+                         audit: bool = True) -> dict:
+    """派活前校验：agent 必须已绑定身份，且 permissions.can(actor,"dispatch",resource) 放行。
+
+    返回与 ``permissions.can()`` 同构的决策 dict（``allow`` 为 False 即必拒）：
+    - 公共池（agent 为 None）：不涉及具体 agent，直接放行（reason=public_pool）；
+    - agent 未绑定：拒绝，reason=agent_unbound，100% 落脱敏审计；
+    - 已绑定但角色无 dispatch 权限：由 can() 拒绝并写 permission.denied 审计；
+    - 已绑定且有权限：放行。
+    """
+    if not agent:
+        return {
+            "allow": True, "decision": "allow", "reason": "public_pool",
+            "actor": None, "role": "", "position": "", "org": "", "team": "",
+            "action": "dispatch", "resource": {}, "audit_event": None,
+        }
+
+    draft = draft if isinstance(draft, dict) else {}
+    resource = {str(k): v for k, v in {
+        "repo": str(draft.get("repo", "") or ""),
+        "draft_id": str(draft.get("id", "") or ""),
+    }.items() if v}
+
+    identity = registry_mod.resolve_agent(
+        agent, bindings_path=bindings_path, hive_dir=hive_dir,
+        snapshot_path=snapshot_path, root=root, org_model=org_model)
+    if identity is None:
+        event = None
+        if audit:
+            fields = perm_mod._scrub({
+                "agent": str(agent),
+                "resource": resource,
+                "reason": "agent_unbound",
+            })
+            try:
+                event = log_mod.audit(log_file, "dispatch.denied",
+                                      deny_reason="agent_unbound",
+                                      **fields)
+            except OSError:
+                event = None
+        return {
+            "allow": False, "decision": "deny", "reason": "agent_unbound",
+            "actor": None, "role": "", "position": "", "org": "", "team": "",
+            "action": "dispatch", "resource": resource,
+            "audit_event": event,
+        }
+
+    actor = {
+        "id": identity["name"],
+        "org": identity.get("org", ""),
+        "team": identity.get("team", ""),
+        "position": identity.get("position", ""),
+        "role": identity.get("role", ""),
+    }
+    decision = perm_mod.can(
+        actor, "dispatch", resource, model=org_model, log_file=log_file,
+        audit=audit)
+    decision = dict(decision)
+    decision["identity"] = identity
+    if not decision.get("allow") and audit:
+        # can() 已写 permission.denied；这里补一条派活侧审计（同源决策原因）
+        fields = perm_mod._scrub({
+            "agent": identity["name"], "actor": actor,
+            "resource": resource, "reason": decision.get("reason", ""),
+        })
+        try:
+            decision["dispatch_audit_event"] = log_mod.audit(
+                log_file, "dispatch.denied",
+                deny_reason=decision.get("reason", ""), **fields)
+        except OSError:
+            decision["dispatch_audit_event"] = None
+    return decision
 
 
 # ---------------------------------------------------------------------------
@@ -185,12 +272,25 @@ def _default_runner(cmd: list[str], cwd: str | Path,
 
 def publish_card(draft: dict, hive_dir: str | Path,
                  agent: str | None = None,
-                 runner=_default_runner) -> dict:
+                 runner=_default_runner,
+                 *, bindings_path=None, snapshot_path=None,
+                 org_model=None, log_file="beacon.log",
+                 audit: bool = True) -> dict:
     """调 hive task new 发布一张草稿，assign 给匹配到的 agent。
 
-    返回 {"id": T-XXXX, "agent": ..., "status": published|lost|failed}。
+    返回 {"id": T-XXXX, "agent": ..., "status": published|lost|failed|denied}。
     push 被拒（被抢）→ status=lost，交给看门狗，不算失败。
+    T-1079：派活前先做身份绑定 + permissions.can("dispatch") 校验，
+    未绑定或越权一律拒绝（status=denied）并落脱敏审计。
     """
+    if agent:
+        gate = check_dispatch_agent(
+            agent, draft, bindings_path=bindings_path, hive_dir=hive_dir,
+            snapshot_path=snapshot_path, org_model=org_model,
+            log_file=log_file, audit=audit)
+        if not gate.get("allow"):
+            return {"id": None, "agent": agent, "status": "denied",
+                    "reason": gate.get("reason", ""), "decision": gate}
     # series 消毒：LLM 分解产出的 series 常拿目标中文名，而 hive 系列名
     # 规则是 [a-z0-9][a-z0-9-]{0,31}；非法时回落 beacon-night，不让整卡丢失。
     series = str(draft.get("series", "")).strip()
@@ -270,8 +370,14 @@ def _write_body(draft: dict) -> Path:
 
 def dispatch(drafts_dir: str | Path, hive_dir: str | Path,
              agents_csv: str | Path = "config/agents.csv",
-             runner=_default_runner) -> list[dict]:
-    """读已批准草稿 → 拓扑排序 → 匹配 agent → 发布。返回发布结果列表。"""
+             runner=_default_runner,
+             *, bindings_path=None, snapshot_path=None,
+             org_model=None, log_file="beacon.log",
+             audit: bool = True) -> list[dict]:
+    """读已批准草稿 → 拓扑排序 → 匹配 agent → 身份校验 → 发布。
+
+    未绑定/越权的 agent 派单必拒：结果项 status=denied 且不调用 hive 发布命令。
+    """
     agents = load_agents(agents_csv)
     drafts = topo_sort(load_approved_drafts(drafts_dir))
     results = []
@@ -281,6 +387,8 @@ def dispatch(drafts_dir: str | Path, hive_dir: str | Path,
         draft["needs"] = sanitize_needs(draft, agents)
         # verify 消毒：口径说明混进 verify 同样整卡拒收；只留机器命令
         draft["verify"] = sanitize_verify(draft)
-        results.append(publish_card(draft, hive_dir, agent=agent,
-                                    runner=runner))
+        results.append(publish_card(
+            draft, hive_dir, agent=agent, runner=runner,
+            bindings_path=bindings_path, snapshot_path=snapshot_path,
+            org_model=org_model, log_file=log_file, audit=audit))
     return results
