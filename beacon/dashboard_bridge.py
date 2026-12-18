@@ -14,12 +14,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
 import time
+import urllib.request
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import goals as goals_mod
+from . import log as log_mod
 
 RETRY_MS = 3000
 HEARTBEAT = {"heartbeat": 1}
@@ -82,6 +87,36 @@ def parse_sse_lines(lines) -> list[dict]:
     return frames
 
 
+def frame_kind(frame: dict) -> str:
+    """识别 SSE 帧类型：summary / heartbeat / other。"""
+    if not isinstance(frame, dict):
+        return "other"
+    summary = frame.get("summary")
+    if isinstance(summary, dict):
+        return "summary"
+    if "heartbeat" in frame or str(frame.get("type") or "").lower() == "heartbeat":
+        return "heartbeat"
+    return "other"
+
+
+def extract_summary_fields(summary: dict | None) -> dict:
+    """从 hiveteam summary 里解析本卡关心的字段（counts/cards/agents/series/meta）。"""
+    data = summary if isinstance(summary, dict) else {}
+    counts = data.get("counts")
+    cards = data.get("cards")
+    agents = data.get("agents")
+    series = data.get("series")
+    meta = data.get("meta")
+    return {
+        "keys": sorted(str(k) for k in data.keys()),
+        "counts": counts if isinstance(counts, dict) else {},
+        "cards": cards if isinstance(cards, list) else [],
+        "agents": agents if isinstance(agents, list) else [],
+        "series": series if isinstance(series, list) else [],
+        "meta": meta if isinstance(meta, dict) else {},
+    }
+
+
 # ---------------------------------------------------------------------------
 # 直连 hiveteam 看板（/api/stream、/api/summary）
 # ---------------------------------------------------------------------------
@@ -98,9 +133,12 @@ class HiveTeamSSEClient:
     """hiveteam 看板只读客户端（直连，不改看板）。"""
 
     def __init__(self, base_url: str = "http://127.0.0.1:8500",
-                 timeout: float = 10.0, opener=None):
+                 timeout: float = 10.0, opener=None,
+                 max_retries: int = 2, retry_backoff: float = 0.2):
         self.base_url = str(base_url).rstrip("/")
         self.timeout = float(timeout)
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff = max(0.0, float(retry_backoff))
         self._opener = opener or _default_open
 
     @property
@@ -111,13 +149,19 @@ class HiveTeamSSEClient:
     def summary_url(self) -> str:
         return f"{self.base_url}/api/summary"
 
-    def iter_frames(self, max_frames: int | None = None):
-        """连 /api/stream，逐帧 yield 解析后的 JSON 对象。"""
+    def iter_frames(self, max_frames: int | None = None,
+                    deadline: float | None = None):
+        """连 /api/stream，逐帧 yield 解析后的 JSON 对象。
+
+        deadline 是 time.monotonic() 的绝对时刻；到点后不再等待下一帧。
+        """
         resp = self._opener(self.stream_url, self.timeout)
         try:
             data_lines: list[str] = []
             count = 0
             for raw in resp:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 line = _decode_line(raw)
                 if line == "":
                     if data_lines:
@@ -165,6 +209,105 @@ class HiveTeamSSEClient:
         if isinstance(data, dict):
             return data
         raise ValueError("hiveteam /api/summary 返回非对象")
+
+
+    def collect_frames(self, *, timeout: float | None = None,
+                       max_frames: int | None = None,
+                       require_summary: int = 1,
+                       require_heartbeat: int = 1,
+                       max_retries: int | None = None,
+                       retry_backoff: float | None = None,
+                       clock=time.monotonic, sleep_fn=time.sleep) -> dict:
+        """有界收集 SSE 帧：超时 + 断线重连次数/退避都可控。
+
+        返回 {ok, frames, summary, heartbeat, summary_fields, reconnects,
+              attempts, elapsed_s, errors}；失败不抛异常。
+        """
+        timeout_s = self.timeout if timeout is None else float(timeout)
+        timeout_s = max(0.0, timeout_s)
+        start = clock()
+        deadline = start + timeout_s
+        retries = self.max_retries if max_retries is None else max(0, int(max_retries))
+        max_attempts = retries + 1
+        backoff = self.retry_backoff if retry_backoff is None else max(0.0, float(retry_backoff))
+
+        frames: list[dict] = []
+        summary: dict | None = None
+        heartbeat: dict | None = None
+        summary_fields: dict = extract_summary_fields(None)
+        summary_count = 0
+        heartbeat_count = 0
+        errors: list[str] = []
+        reconnects = 0
+        attempts_used = 0
+
+        for attempt in range(1, max_attempts + 1):
+            attempts_used = attempt
+            if attempt > 1:
+                reconnects += 1
+                remaining = max(0.0, deadline - clock())
+                wait = min(backoff * (2 ** (attempt - 2)), remaining)
+                if wait > 0:
+                    sleep_fn(wait)
+            if clock() >= deadline:
+                break
+            gen = self.iter_frames(max_frames=None, deadline=deadline)
+            try:
+                for frame in gen:
+                    frames.append(frame)
+                    kind = frame_kind(frame)
+                    if kind == "summary":
+                        summary_count += 1
+                        if summary is None:
+                            summary = frame["summary"]
+                            summary_fields = extract_summary_fields(summary)
+                    elif kind == "heartbeat":
+                        heartbeat_count += 1
+                        if heartbeat is None:
+                            heartbeat = frame
+                    if max_frames is not None and len(frames) >= int(max_frames):
+                        break
+                    if (max_frames is None
+                            and summary_count >= int(require_summary)
+                            and heartbeat_count >= int(require_heartbeat)):
+                        break
+                    if clock() >= deadline:
+                        break
+            except Exception as exc:  # noqa: BLE001 - 网络超时/断线由调用方看 ok
+                errors.append(_redact_text(f"{type(exc).__name__}: {exc}"))
+            finally:
+                close = getattr(gen, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+            satisfied = (summary_count >= int(require_summary)
+                         and heartbeat_count >= int(require_heartbeat))
+            if max_frames is not None and len(frames) >= int(max_frames):
+                break
+            if satisfied and max_frames is None:
+                break
+            if clock() >= deadline:
+                break
+
+        ok = (summary_count >= int(require_summary)
+              and heartbeat_count >= int(require_heartbeat))
+        return {
+            "ok": ok,
+            "frames": frames,
+            "summary": summary,
+            "heartbeat": heartbeat,
+            "summary_fields": summary_fields,
+            "frame_count": len(frames),
+            "summary_count": summary_count,
+            "heartbeat_count": heartbeat_count,
+            "reconnects": reconnects,
+            "attempts": attempts_used,
+            "elapsed_s": round(max(0.0, clock() - start), 3),
+            "errors": errors,
+            "stream_url": _safe_url(self.stream_url),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +377,513 @@ def merge_summary(base_summary: dict | None, beacon_summary: dict) -> dict:
         merged["updated_at"] = ts
         merged.setdefault("generated_at", ts)
     return merged
+
+
+# ---------------------------------------------------------------------------
+# 公开面脱敏 / 灯台状态读取 / 看板可见文件落盘（T-1051）
+# ---------------------------------------------------------------------------
+
+_SENSITIVE_KEYS = ("token", "secret", "password", "passwd", "authorization",
+                   "cookie", "credential", "api_key", "apikey")
+
+
+def _redact_text(text) -> str:
+    s = str(text or "")
+    s = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1***", s)
+    s = re.sub(r"(?i)((?:token|secret|password|passwd|key)=)[^&\s]+",
+               r"\1***", s)
+    s = re.sub(r"(?i)(://[^/\s:]+:[^@\s]+@)", "://***@", s)
+    for key, value in os.environ.items():
+        upper = key.upper()
+        val = str(value or "")
+        if len(val) >= 6 and any(part in upper for part in
+                                 ("TOKEN", "SECRET", "PASSWORD", "PASSWD")):
+            s = s.replace(val, "***")
+    s = re.sub(r"(?:[A-Za-z]:\\[^\s\"']+|/(?:Users|home|private|var|tmp)/[^\s\"']+)",
+               "<path>", s)
+    return s[:500]
+
+
+def _safe_url(url: str) -> str:
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+def _redact_obj(value):
+    """公开面数据兜底脱敏：敏感键丢弃，字符串擦除 token/URL 密钥/绝对路径。"""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            lower = str(key).lower()
+            if any(part in lower for part in _SENSITIVE_KEYS):
+                continue
+            out[str(key)] = _redact_obj(item)
+        return out
+    if isinstance(value, list):
+        return [_redact_obj(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_obj(item) for item in value]
+    if isinstance(value, str):
+        return _redact_text(value)
+    return value
+
+
+def _read_json_file(path: Path, default=None):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return default
+    return data if isinstance(data, dict) else default
+
+
+def _as_int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _day_label(now: datetime | None = None) -> str:
+    moment = now or datetime.now().astimezone()
+    return moment.strftime("%Y-%m-%d")
+
+
+def _night_dir(root: Path, day: str) -> Path | None:
+    reports = root / "reports"
+    if not reports.exists():
+        return None
+    matches = sorted(p for p in reports.glob(f"night-{day}*") if p.is_dir())
+    return matches[-1] if matches else None
+
+
+def read_orchestrator_state(root: str | Path,
+                           now: datetime | None = None) -> dict:
+    """读 orchestrator_state.json（兼容 state/orchestrator.json 与夜跑归档副本）。"""
+    root_path = Path(root)
+    candidates = [root_path / "state" / "orchestrator.json",
+                  root_path / "state" / "orchestrator_state.json"]
+    night = _night_dir(root_path, _day_label(now))
+    if night is not None:
+        candidates.append(night / "orchestrator_state.json")
+    for path in candidates:
+        data = _read_json_file(path)
+        if data is not None:
+            try:
+                shown = str(path.relative_to(root_path)).replace(os.sep, "/")
+            except ValueError:
+                shown = path.name
+            return {"state": data, "path": shown}
+    return {"state": {}, "path": ""}
+
+
+def read_circuit_state(root: str | Path) -> dict:
+    root_path = Path(root)
+    path = root_path / "state" / "circuit_breaker.json"
+    data = _read_json_file(path) or {}
+    is_open = bool(data.get("open", False))
+    return {
+        "open": is_open,
+        "auto_mode": bool(data.get("auto_mode", not is_open)),
+        "consecutive_failures": _as_int(data.get("consecutive_failures")),
+        "failures_total": _as_int(data.get("failures_total")),
+        "alerts": _as_int(data.get("alerts")),
+        "tripped_at": _redact_text(data.get("tripped_at") or "")[:64],
+        "trip_reason": _redact_text(data.get("trip_reason") or "")[:160],
+        "recovered_at": _redact_text(data.get("recovered_at") or "")[:64],
+        "thresholds": data.get("thresholds")
+        if isinstance(data.get("thresholds"), dict) else {},
+    }
+
+
+def read_night_progress(root: str | Path,
+                        now: datetime | None = None) -> dict:
+    """今日夜跑进度：reports/night-<today>* 有 run_night.json → done/failed，否则 running。"""
+    root_path = Path(root)
+    day = _day_label(now)
+    night = _night_dir(root_path, day)
+    if night is None:
+        return {
+            "date": day,
+            "phase": "idle",
+            "exists": False,
+            "dir": "",
+            "ok": None,
+            "stop_reason": "",
+            "iterations": None,
+            "stats": {"claimed": 0, "done": 0, "failed": 0},
+            "verify_ok": None,
+            "preflight_ok": None,
+        }
+    run = _read_json_file(night / "run_night.json")
+    verify = (_read_json_file(night / "verify_nogateway.json")
+              or _read_json_file(night / "verify.json"))
+    preflight = _read_json_file(night / "preflight.json")
+    ok = None
+    stats = {"claimed": 0, "done": 0, "failed": 0}
+    stop_reason = ""
+    iterations = None
+    if run is not None:
+        raw_ok = run.get("ok")
+        if isinstance(raw_ok, bool):
+            ok = raw_ok
+        phase = "failed" if raw_ok is False else "done"
+        raw_stats = run.get("stats") if isinstance(run.get("stats"), dict) else {}
+        stats = {
+            "claimed": _as_int(raw_stats.get("claimed")),
+            "done": _as_int(raw_stats.get("done")),
+            "failed": _as_int(raw_stats.get("failed")),
+        }
+        stop_reason = _redact_text(run.get("stop_reason") or "")[:80]
+        if isinstance(run.get("iterations"), int):
+            iterations = run.get("iterations")
+    else:
+        phase = "running"
+    verify_ok = None
+    if isinstance(verify, dict) and isinstance(verify.get("ok"), bool):
+        verify_ok = verify.get("ok")
+    preflight_ok = None
+    if isinstance(preflight, dict) and isinstance(preflight.get("ok"), bool):
+        preflight_ok = preflight.get("ok")
+    return {
+        "date": day,
+        "phase": phase,
+        "exists": True,
+        "dir": night.name,
+        "ok": ok,
+        "stop_reason": stop_reason,
+        "iterations": iterations,
+        "stats": stats,
+        "verify_ok": verify_ok,
+        "preflight_ok": preflight_ok,
+    }
+
+
+def beacon_state_from_files(root: str | Path, hive_dir: str | Path | None = None,
+                            now: datetime | None = None,
+                            events: list | None = None) -> dict:
+    """从 orchestrator_state.json + circuit_breaker.json + 今日夜跑产物组装 beacon 状态。"""
+    root_path = Path(root)
+    moment = now or datetime.now().astimezone()
+    orch_info = read_orchestrator_state(root_path, now=moment)
+    orch = orch_info.get("state") or {}
+    published = orch.get("published") if isinstance(orch.get("published"), dict) else {}
+    closed_raw = orch.get("closed") if isinstance(orch.get("closed"), list) else []
+    closed_ids: list[str] = []
+    for item in closed_raw:
+        if isinstance(item, str) and item:
+            closed_ids.append(item)
+        elif isinstance(item, dict):
+            cid = item.get("card_id") or item.get("id")
+            if cid:
+                closed_ids.append(str(cid))
+    closed_set = set(closed_ids)
+
+    in_flight: list[dict] = []
+    seen: set[str] = set()
+    for draft_id, info in published.items():
+        if isinstance(info, dict):
+            card_id = str(info.get("card_id") or "")
+            if not card_id or card_id in closed_set or card_id in seen:
+                continue
+            seen.add(card_id)
+            in_flight.append({
+                "id": card_id,
+                "draft_id": str(draft_id),
+                "state": _redact_text(info.get("status") or "published")[:32],
+                "source": "orchestrator",
+            })
+        elif isinstance(info, str) and info and info not in closed_set \
+                and info not in seen:
+            seen.add(info)
+            in_flight.append({"id": info, "state": "published",
+                              "source": "orchestrator"})
+
+    if hive_dir:
+        try:
+            hive_summary = summary_from_hive(hive_dir, now=moment)
+        except Exception:
+            hive_summary = {}
+        for card in hive_summary.get("cards") or []:
+            if not isinstance(card, dict):
+                continue
+            cid = str(card.get("id") or "")
+            state = str(card.get("state") or "").lower()
+            if not cid or cid in seen:
+                continue
+            if state in ("assigned", "claimed", "in_progress", "doing",
+                         "running"):
+                seen.add(cid)
+                in_flight.append({"id": cid, "state": state,
+                                  "source": "hive"})
+
+    night = read_night_progress(root_path, now=moment)
+    circuit = read_circuit_state(root_path)
+    ts = moment.isoformat(timespec="seconds")
+    state = {
+        "source": "beacon",
+        "generated_at": ts,
+        "updated_at": ts,
+        "phase": night["phase"],
+        "night": night,
+        "progress": {
+            "phase": night["phase"],
+            "claimed": night["stats"]["claimed"],
+            "done": night["stats"]["done"],
+            "failed": night["stats"]["failed"],
+            "iterations": night.get("iterations"),
+        },
+        "circuit": circuit,
+        "orchestrator": {
+            "updated_at": _redact_text(orch.get("updated_at") or "")[:64],
+            "published": len(published),
+            "closed": len(closed_set),
+            "in_flight_count": len(in_flight),
+            "source_file": orch_info.get("path") or "",
+        },
+        "in_flight": in_flight,
+        "events": list(events or []),
+    }
+    return _redact_obj(state)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def render_summary_sse(summary: dict, retry_ms: int = RETRY_MS) -> str:
+    return format_retry(retry_ms) + format_sse_data({"summary": summary})
+
+
+def _post_json(url: str, payload: bytes, headers: dict,
+               opener=None, timeout: float = 10.0) -> dict:
+    if opener is not None:
+        req = urllib.request.Request(url, data=payload, headers=headers,
+                                     method="POST")
+        with opener(req, timeout) as resp:
+            status = getattr(resp, "status", None) or getattr(
+                resp, "getcode", lambda: None)()
+            raw = resp.read() if callable(getattr(resp, "read", None)) else b""
+            return {"http_status": status, "body": raw.decode("utf-8", "replace")[:500]}
+    req = urllib.request.Request(url, data=payload, headers=headers,
+                                 method="POST")
+    proxy_free = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with proxy_free.open(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        raw = resp.read()
+        return {"http_status": status,
+                "body": raw.decode("utf-8", "replace")[:500]}
+
+
+def publish_beacon_state(root: str | Path, state: dict | None = None, *,
+                         base_summary: dict | None = None,
+                         reports_dir: str | Path | None = None,
+                         push_url: str | None = None,
+                         push_token: str | None = None,
+                         opener=None,
+                         log_file: str | Path | None = None,
+                         now: datetime | None = None,
+                         hive_dir: str | Path | None = None,
+                         retry_ms: int = RETRY_MS) -> dict:
+    """把灯台状态发布到看板可见处。
+
+    默认（hiveteam 看板没有 summary 写端点）：落到 reports/beacon_live.json +
+    reports/beacon_live.sse（SSE 帧文件，前端 GET 即可消费）；若显式配置
+    BEACON_DASHBOARD_PUSH_URL/push_url 则额外 POST JSON，失败仍回落文件。
+    """
+    root_path = Path(root)
+    moment = now or datetime.now().astimezone()
+    if state is None:
+        state = beacon_state_from_files(root_path, hive_dir=hive_dir, now=moment)
+    safe_state = _redact_obj(dict(state or {}))
+    merged = merge_summary(_redact_obj(base_summary or {}), safe_state)
+    out_dir = Path(reports_dir) if reports_dir else root_path / "reports"
+    json_path = out_dir / "beacon_live.json"
+    sse_path = out_dir / "beacon_live.sse"
+    updated = str(safe_state.get("updated_at") or safe_state.get("generated_at")
+                  or moment.isoformat(timespec="seconds"))
+    snapshot = {
+        "generated_at": updated,
+        "source": "beacon-bridge",
+        "summary": merged,
+        "beacon": safe_state,
+    }
+    _atomic_write(json_path, json.dumps(snapshot, ensure_ascii=False,
+                                        indent=2) + "\n")
+    _atomic_write(sse_path, render_summary_sse(merged, retry_ms=retry_ms))
+
+    http_result = None
+    mode = "file"
+    target = str(push_url if push_url is not None else
+                 os.environ.get("BEACON_DASHBOARD_PUSH_URL", "") or "").strip()
+    if target:
+        token = str(push_token if push_token is not None else
+                    os.environ.get("BEACON_DASHBOARD_PUSH_TOKEN", "") or "")
+        body = json.dumps({"summary": merged, "beacon": safe_state},
+                          ensure_ascii=False).encode("utf-8")
+        if token:
+            body = body.replace(token.encode("utf-8"), b"***")
+        headers = {"Content-Type": "application/json; charset=utf-8"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            posted = _post_json(target, body, headers, opener=opener)
+            status_code = posted.get("http_status")
+            if status_code is not None and int(status_code) >= 400:
+                raise RuntimeError(f"HTTP {status_code}")
+            http_result = {"status": "sent", "http_status": status_code,
+                           "url": _safe_url(target)}
+            mode = "http"
+        except Exception as exc:  # noqa: BLE001 - 推流失败仍保留文件通道
+            err_code = getattr(exc, "code", None)
+            http_result = {
+                "status": "failed",
+                "error": _redact_text(f"{type(exc).__name__}: {exc}"),
+                "code": err_code,
+                "http_status": err_code,
+                "url": _safe_url(target),
+            }
+            mode = "file_fallback"
+    result = {
+        "ok": True,
+        "mode": mode,
+        "phase": str(safe_state.get("phase") or ""),
+        "files": {"json": str(json_path), "sse": str(sse_path)},
+        "http": http_result,
+        "summary": merged,
+    }
+    if log_file:
+        try:
+            log_mod.audit(
+                log_file, "dashboard.publish", mode=mode,
+                phase=result["phase"],
+                url=_safe_url(target) if target else "",
+                http_status=(http_result or {}).get("http_status"),
+                json_file=json_path.name, sse_file=sse_path.name)
+        except OSError:
+            pass
+    return result
+
+
+class LiveDashboardBridge:
+    """T-1051 端到端：订阅 hiveteam 真 SSE + 读灯台文件状态 + 发布到看板可见处。"""
+
+    def __init__(self, root: str | Path, *, hiveteam_url: str = "",
+                 client=None, bridge: DashboardBridge | None = None,
+                 reports_dir: str | Path | None = None,
+                 push_url: str | None = None, push_token: str | None = None,
+                 retry_ms: int = RETRY_MS, now_fn=None,
+                 hive_dir: str | Path | None = None,
+                 max_retries: int = 2, retry_backoff: float = 0.2,
+                 history_path: str | Path | None = None,
+                 log_file: str | Path | None = None):
+        self.root = Path(root)
+        self.client = client or (HiveTeamSSEClient(hiveteam_url)
+                                 if hiveteam_url else None)
+        self.now_fn = now_fn or (lambda: datetime.now().astimezone())
+        if bridge is None:
+            state = beacon_state_from_files(self.root, hive_dir=hive_dir,
+                                            now=self.now_fn())
+            bridge = DashboardBridge(client=self.client, retry_ms=retry_ms,
+                                     state=state,
+                                     clock=self.now_fn)
+        self.bridge = bridge
+        self.reports_dir = Path(reports_dir) if reports_dir else self.root / "reports"
+        self.push_url = push_url
+        self.push_token = push_token
+        self.hive_dir = hive_dir
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff = max(0.0, float(retry_backoff))
+        self.log_file = Path(log_file) if log_file else self.root / "beacon.log"
+        self.history_path = (Path(history_path) if history_path
+                             else self.reports_dir / "beacon_live_history.jsonl")
+        self.phases: list[str] = []
+        self.transitions: list[dict] = []
+        self.records: list[dict] = []
+        self._last_phase: str | None = None
+        self.live_collect: dict | None = None
+
+    def collect_hiveteam(self, *, timeout: float = 10.0,
+                         max_frames: int | None = None,
+                         require_summary: int = 1,
+                         require_heartbeat: int = 1) -> dict:
+        """订阅真 /api/stream 收 summary+heartbeat；把 summary 作为合并基底。"""
+        if self.client is None:
+            return {"ok": False, "frames": [], "summary": None,
+                    "heartbeat": None, "errors": ["no_client"],
+                    "frame_count": 0, "reconnects": 0, "attempts": 0,
+                    "summary_fields": extract_summary_fields(None)}
+        result = self.client.collect_frames(
+            timeout=timeout, max_frames=max_frames,
+            require_summary=require_summary,
+            require_heartbeat=require_heartbeat,
+            max_retries=self.max_retries,
+            retry_backoff=self.retry_backoff)
+        summary = result.get("summary")
+        if isinstance(summary, dict):
+            self.bridge.ingest_hiveteam(summary)
+        self.live_collect = result
+        return result
+
+    def refresh(self) -> dict:
+        """读一次灯台状态 → 更新桥 → 落看板可见文件/可选 POST → 记录变化。"""
+        moment = self.now_fn()
+        state = beacon_state_from_files(self.root, hive_dir=self.hive_dir,
+                                        now=moment)
+        self.bridge.publish(state)
+        base = getattr(self.bridge, "_hiveteam_summary", {}) or {}
+        published = publish_beacon_state(
+            self.root, state, base_summary=base,
+            reports_dir=self.reports_dir, push_url=self.push_url,
+            push_token=self.push_token, log_file=self.log_file, now=moment)
+        phase = str(state.get("phase") or "")
+        if phase != self._last_phase:
+            self.transitions.append({
+                "from": self._last_phase, "to": phase,
+                "ts": moment.isoformat(timespec="seconds")})
+            self._last_phase = phase
+        self.phases.append(phase)
+        record = {
+            "ts": moment.isoformat(timespec="seconds"),
+            "phase": phase,
+            "published": {k: v for k, v in published.items() if k != "summary"},
+            "summary": published["summary"],
+            "state": state,
+        }
+        self.records.append(record)
+        try:
+            self.history_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.history_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "ts": record["ts"],
+                    "phase": phase,
+                    "summary": published["summary"],
+                }, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        return record
+
+    def watch(self, ticks: int = 1, interval: float = 0.0,
+              sleep_fn=time.sleep) -> dict:
+        """连跑 N 次刷新；夜跑期间 phases 会记录 running→done 变化。"""
+        records = []
+        n = max(1, int(ticks))
+        for i in range(n):
+            records.append(self.refresh())
+            if i + 1 < n and interval > 0:
+                sleep_fn(float(interval))
+        return {
+            "ok": True,
+            "phases": list(self.phases),
+            "transitions": list(self.transitions),
+            "records": records,
+            "bridge_version": self.bridge.version,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -382,14 +1032,75 @@ def main(argv: list[str] | None = None) -> int:
         description="灯台 Beacon · hiveteam 看板 SSE 桥接")
     parser.add_argument("--hiveteam-url", default="")
     parser.add_argument("--hive-dir", default="")
+    parser.add_argument("--root", default="",
+                        help="灯台数据根（含 state/ reports/），用于读状态/落盘")
     parser.add_argument("--frames", type=int, default=0,
                         help="打印 N 帧 SSE 后退出（0=打印当前 summary）")
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8501)
+    parser.add_argument("--live", action="store_true",
+                        help="真订阅 hiveteam SSE 一次 + 发布灯台状态到看板可见文件")
+    parser.add_argument("--watch", type=int, default=0,
+                        help="连续刷新灯台状态 N 次（夜跑期间看 running→done）")
+    parser.add_argument("--interval", type=float, default=0.0)
+    parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--reports-dir", default="")
+    parser.add_argument("--push-url", default="")
+    parser.add_argument("--max-retries", type=int, default=2)
+    parser.add_argument("--retry-backoff", type=float, default=0.2)
     args = parser.parse_args(argv)
-    state = summary_from_hive(args.hive_dir) if args.hive_dir \
-        else build_summary()
+
+    if args.live or args.watch > 0:
+        root = args.root or "."
+        live = LiveDashboardBridge(
+            root, hiveteam_url=args.hiveteam_url,
+            reports_dir=args.reports_dir or None,
+            push_url=args.push_url or None,
+            hive_dir=args.hive_dir or None,
+            max_retries=args.max_retries,
+            retry_backoff=args.retry_backoff,
+            log_file=Path(root) / "beacon.log")
+        collect_info = None
+        if args.hiveteam_url:
+            collect_info = live.collect_hiveteam(
+                timeout=args.timeout,
+                max_frames=args.frames if args.frames > 0 else None)
+        if args.watch > 0:
+            summary = live.watch(ticks=args.watch, interval=args.interval)
+        else:
+            summary = {"ok": True, "records": [live.refresh()],
+                       "phases": list(live.phases),
+                       "transitions": list(live.transitions)}
+        out = {
+            "live": True,
+            "collect": None if collect_info is None else {
+                "ok": collect_info.get("ok"),
+                "frame_count": collect_info.get("frame_count"),
+                "summary_count": collect_info.get("summary_count"),
+                "heartbeat_count": collect_info.get("heartbeat_count"),
+                "summary_fields": collect_info.get("summary_fields"),
+                "reconnects": collect_info.get("reconnects"),
+                "attempts": collect_info.get("attempts"),
+                "elapsed_s": collect_info.get("elapsed_s"),
+                "errors": collect_info.get("errors"),
+                "stream_url": collect_info.get("stream_url"),
+            },
+            "phases": summary.get("phases"),
+            "transitions": summary.get("transitions"),
+            "publishes": [
+                {"ts": r["ts"], "phase": r["phase"],
+                 "published": r["published"]}
+                for r in summary.get("records", [])
+            ],
+        }
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0
+
+    state = (beacon_state_from_files(args.root, hive_dir=args.hive_dir or None)
+             if args.root else
+             (summary_from_hive(args.hive_dir) if args.hive_dir
+              else build_summary()))
     bridge = DashboardBridge(args.hiveteam_url, state=state)
     if args.serve:
         bridge.serve_http(args.host, args.port)
