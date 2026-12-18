@@ -242,8 +242,20 @@ Get-Content "reports\night-$d\credentials.json"   # 脱敏：来源应是 creden
   运行中 lightharness 进程环境跨进程读取失败（setup_env `-HarnessPid` / `-AutoDetectHarnessPid` 均报缺失）。
 - 该 lightharness 以随机 token 启动（token 仅在内存），`/api/sessions` 无 token 返回 401。
 - 端口为自适应随机（已观察到 60270 → 51648 变化），不可写死。
-- **解除办法**：以固定 `HARNESS_TOKEN` 重启 lightharness 服务，并把同一 token 装入
-  `beacon/harness_token` 凭据；或由值守人提供该 token 走 `install_credentials.ps1 -Action Rotate`。
+- **解除办法（2026-12-18 更新）**：发现 beacon 自带 LLM 网关兜底（`beacon/llm_client.py`），
+  默认 URL `http://127.0.0.1:8326/v1` + 密钥文件 `~/.dsh/openai-gateway/api-key`（均存在），
+  只需显式设 `BEACON_LLM_MODEL=buddy/hy4flash-free` 即启用。已端到端验证：网关 200、
+  能产出分解 JSON 计划，**分解无需 lightharness token**。
+  但 `preflight` 仍把 lightharness 探针当硬门禁（缺 token + URL 60270 不可达 → 4/5 判红），
+  不认网关兜底路径 —— 这是新发现的代码缺口，已发卡修（preflight 支持 llm_gateway 兜底模式）。
+  旧办法（固定 token 重启 lightharness）保留为备选，但不再是必须。
+
+### 6.3.2 LLM 网关兜底配置（2026-12-18 值机）
+
+- `BEACON_LLM_URL=http://127.0.0.1:8326/v1`（llm_client 默认值，无需显式设）；
+- `BEACON_LLM_KEY_FILE=~/.dsh/openai-gateway/api-key`（默认值，密钥长度 43，值守进程可读）；
+- `BEACON_LLM_MODEL=buddy/hy4flash-free`（**必须显式设**，否则兜底不启用——llm_client 刻意不静默回退）；
+- 实测 `llm_client.chat()` 返回合法分解 JSON；`beacon preflight` 目前仍判红（见上，待卡修）。
 
 自动化覆盖（不替代真触发）：`tests/test_scheduled_run.py` 用合成 fixture 覆盖
 「空会话 env → 持久化凭据 → preflight 5/5 → 夜跑达标 → 产物布局 → 预检失败真发告警」。
