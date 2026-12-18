@@ -230,6 +230,7 @@ Get-Content "reports\night-$d\credentials.json"   # 脱敏：来源应是 creden
 | 2026-12-17 | agent 在 Linux 开发机（fb98）——无 Windows 计划任务/Credential Manager | — | — | — | 未执行，移至 Windows 值机 |
 | 2026-12-18 | **Windows 值机（部分）**：lightmem token 已装 Credential Manager；harness token 无源 | 会话 `BEACON_*` 为空 | — | — | **阻塞**：harness token 缺失，preflight 不可能 5/5，未触发 |
 | 2026-12-18 | 开发机（macOS）合成 fixture `tests/test_unattended_gateway.py` | 合成 env 无 `BEACON_HARNESS_TOKEN`，LLM 网关已配 | 合成产物（tmp）：preflight degraded、日报、5 卡 | —（合成，非真触发） | **合成通过 6/6**；Windows `Start-ScheduledTask BeaconNightly` 真触发未执行（本机无 Windows 任务计划程序），不 mark 真触发通过 |
+| 2026-12-18 | Windows 值机（desktop-ic6rtq4）合成链路 `tests/test_unattended_final.py`（T-1041） | 合成 env 无 `BEACON_HARNESS_TOKEN`，仅靠配置 llm_* 映射启用兜底 | 合成产物（tmp）：preflight degraded、8326 网关 trace、日报、5 卡 | 合成 trace 认可兜底（合法 8326，gateway_used 空） | **合成通过 6/6**（Y-1 配置映射→Y-2 RunNow 放行→Y-3 网关 trace→夜间达标→verify 认可→日报→无告警 + 反证）；真触发未执行：本机 `BeaconNightly` 计划任务未注册、无 8326/18443 监听网关服务，不具备真触发条件，不 mark 真触发通过 |
 
 ### 6.3.1 Windows 值机记录（2026-12-18）
 
@@ -362,6 +363,24 @@ python -m pytest -q tests/test_unattended_gateway.py
 
 > 真触发证据必须来自 Windows 任务计划程序；未执行前不得把合成 fixture 当
 > 真触发通过，也不得 mark 该真触发项为 done。
+
+**缺口 A/B/C 已补齐（2026-12-18，T-1038/T-1039/T-1040）**：
+- 缺口 A（RunNow 凭据闸门）→ **T-1039**：`scheduler_setup.ps1` 按兜底模式裁剪
+  `credential.require`——有 llm_model 时只 `--names lightmem_token`，零 harness token
+  放行；无兜底仍要求双凭据（fail-closed）。
+- 缺口 B（网关 trace + 验收口径）→ **T-1040**：`llm_client.chat()` 写 `llm_gateway`
+  reqtrace（脱敏）；`verify_nogateway.py` 认合法 8326 模型网关兜底（harness degraded
+  + 合法 llm_gateway 请求 → 降级绿），60282/18444 协议翻译网关仍禁，8326 不入
+  GATEWAY_PORTS。
+- 缺口 C（config.py llm_*→env 映射）→ **T-1038**：`load_config()` 把 yaml 的
+  `llm_*` 映射进 `BEACON_LLM_*`（env 优先），仅靠配置文件即可启用兜底。
+
+**T-1041 真触发复验状态**：合成链路 `tests/test_unattended_final.py` 6/6 通过，
+但 2026-12-18 在 Windows 值机 desktop-ic6rtq4 实测 `BeaconNightly` 计划任务
+未注册、无 8326/18443 监听服务，不具备真触发条件。按卡面「若失败如实记录根因，
+不 mark done」——真触发项仍为待办，须在已注册计划任务且网关/lightmem 服务在线的
+值机执行 `Remove-Item Env:BEACON_HARNESS_TOKEN` → `Start-ScheduledTask -TaskName
+BeaconNightly` 后按第 6 章核对产物，不得用合成 fixture 冒充。
 
 ## 7. 连续值守稳定性与误拆率（T-1021）
 
