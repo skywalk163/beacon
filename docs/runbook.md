@@ -639,3 +639,70 @@ alerts.jsonl（1 条，脱敏）：
   「恢复后下一夜自动成功」要等 12-19 夜跑补证。
 - 本机（fb98）无法直连 win10 的 `G:\` 数据根，未复制 Windows 夜跑产物；
   上表 12-18 一行引用第 6.3.4 节的真触发记录，不是本机重跑。
+
+## 8. 连续 N 夜正确模式：每日自动证据 + 到期汇总短卡（T-1062 / W-3）
+
+**先记住结论：不发跨天卡。** hive 卡是小时级租约，一张卡持有 3 天会被 gc 回收；
+「连续 3 夜验收」的正确模式是——定时器（`BeaconNightly` 每日 22:00）每天自动产
+`reports/night-<date>/` 证据，`scripts/check_streak.py` 每天自动追加一次轻检查写入
+数据根 `streak_status.json`；达到目标 N 夜后，另发一张**分钟级汇总短卡**跑
+`scripts/verify_streak.py` 收口即可，不需要人工守 3 天。
+
+### 8.1 每日自动证据（不阻塞夜跑）
+
+- `beacon/report.py::write_daily` 落晨报时自动调用 `scripts/check_streak.py` 刷新
+  `<DATA_ROOT>/streak_status.json`；检查失败只写告警/审计，不回滚晨报与夜跑产物。
+- 归档完 `night-<date>/` 之后（或由定时器/观察脚本）可再追加一次（推荐）：
+
+```bash
+python scripts/check_streak.py <DATA_ROOT>/reports --nights 3 --json
+# rc=0 = 检查完成并已落 streak_status.json（是否达标看 achieved/ok）；1 = 检查自身异常
+```
+
+`streak_status.json` 关键字段（口径完全复用 `verify_streak.py`，不另造）：
+
+| 字段 | 含义 |
+|---|---|
+| `streak` / `target_nights` / `achieved` | 当前连续达标夜数 / 目标 N / 是否达到目标 N |
+| `ok` | `achieved` 且误拆率 `<5%` 且幂等 OK |
+| `streak_dates` / `broken_at` / `gaps` | 连续日期链 / 断链缺日 / 缺口区间 |
+| `missing_dates` | 中间缺失的具体日期列表 |
+| `misdecompose_rate` / `misdecompose` | 误拆率与明细（healed / attempted） |
+| `idempotency` | memory_id / card_id 幂等结论 |
+| `excluded_synthetic` | 被剔除的合成夜目录及原因（不计入连续达标） |
+| `aggregate_command` / `aggregate_card_hint` | 到期汇总命令 / 汇总短卡提示 |
+
+**合成夜不入连续**：目录名带 `synthetic`/`fake`/`mock`/`fixture`/`example`，或
+`verify_nogateway.json`/`run_night.json`/`preflight.json` 里带同名 `true` 标记的
+`night-*` 一律剔除，并在 `excluded_synthetic` 留痕（反证：同目录跑 `verify_streak.py`
+会把它算进去，`check_streak` 不会）。
+
+### 8.2 晨报连续值守行
+
+`beacon/report.py` 晨报顶部新增一行（数据来自 `streak_status.json`）：
+
+```text
+连续值守：X/N 夜
+```
+
+`N` 默认 3，可用 `check_streak.py --nights N` 或环境变量 `BEACON_STREAK_NIGHTS` 调整；
+断夜/缺口在晨报产出的同时会向数据根 `alerts.jsonl` 追加「连续值守出现缺口日期」告警。
+
+### 8.3 到期汇总短卡（分钟级，不发跨天卡）
+
+当 `streak_status.json` 的 `achieved=true`（`aggregate_card_hint` 已给出命令）时，
+由人 / total lead 发一张**分钟级短卡**，卡内 verify 只需一条命令：
+
+```bash
+python scripts/verify_streak.py reports --nights N --json   # rc=0 收口
+```
+
+- 不要求任何一张卡持有超过 1 天；不 sleep/poll 等夜，不做跨日夜卡；
+- 证据由 `BeaconNightly` 每日自动产出，汇总卡只做验收；
+- 若缺口或未达标，如实保留 `streak_status.json` / `reasons`，不得补假目录或调低口径。
+
+### 8.4 当前进度（如实记录）
+
+截至 2026-12-18：仓库与 fb98 上只有 `night-2026-12-18` 一夜真产物，
+12-19 / 12-20 由 `BeaconNightly` 每天 22:00 自动产出；在它们落盘前不得伪造，
+`streak_status.json` 当前为 `连续值守：1/3 夜`（待 12-19/12-20 自动追上）。
