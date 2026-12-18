@@ -44,6 +44,14 @@
 > 定时器 `BeaconNightly` 拉起的是全新进程环境，拿不到手工注入的会话级 `BEACON_*` token，
 > 明晚自动跑很可能 preflight 红却无人知。S-1 把凭据持久化（Credential Manager），
 > S-2 清空 env 真触发定时器验证，S-3 告警升级闭环，S-4 三夜连跑 + 幂等 + 误拆率统计。
+>
+> **Windows 值机（2026-12-18）+ V6 解阻塞（T-1026~T-1028）**：值机发现值守死结——
+> lightharness 端口/token 都随机、只在内存，preflight 硬门禁判红（4/5），夜跑拒绝启动。
+> 但 beacon 自带 LLM 网关兜底（`llm_client.py`，默认 8326 网关 + api-key 文件，均已验证可用，
+> 只需显式 `BEACON_LLM_MODEL=buddy/hy4flash-free`），分解根本不需要 harness token。
+> 值机已装 lightmem 凭据（Credential Manager），并把发现写入 runbook 6.3.1/6.3.2。
+> V6：X-1 让 preflight 认网关兜底（lightharness 降级为非硬门禁）、X-2 配置落值守+定时器、
+> X-3 零 harness token 真触发复验。解完这个结，无人值守才真正成立。
 
 ## 二、实施阶段（会话数口径）
 
