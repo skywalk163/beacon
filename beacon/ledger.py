@@ -108,13 +108,47 @@ def _usage_tokens(usage: dict) -> dict:
     }
 
 
+def _maybe_budget(entry: dict, card_id: str, *, budget=None,
+                  budget_log=None, budget_root=None, goal_id: str = "",
+                  team: str = "", budget_now=None) -> dict | None:
+    """T-1077 可选预算计量钩子：budget 为 None/False 时零副作用（旧口径不变）。
+
+    budget=True 读默认 config/budget.yaml；budget=dict 直接用；budget=str/Path
+    视为配置文件路径。仅把 token 增量交给 budget.meter_usage，不改 entry 字段。
+    """
+    if budget in (None, False):
+        return None
+    from . import budget as budget_mod  # 延迟导入避免循环依赖
+
+    if isinstance(budget, dict):
+        cfg = budget
+    elif isinstance(budget, (str, Path)):
+        cfg = budget_mod.load_budget_config(path=budget)
+    else:
+        cfg = budget_mod.load_budget_config(root=budget_root)
+    tokens = (int(entry.get("input_tokens", 0) or 0)
+              + int(entry.get("output_tokens", 0) or 0)
+              + int(entry.get("cache_read_tokens", 0) or 0)
+              + int(entry.get("cache_write_tokens", 0) or 0))
+    return budget_mod.meter_usage(
+        tokens=tokens, goal=goal_id or "default",
+        team=team or entry.get("team") or "default",
+        agent=str(entry.get("agent") or "default"), config=cfg,
+        shadow_log=budget_log, root=budget_root, now=budget_now,
+        project=card_id)
+
+
 def record_usage(ledger_path: str | Path, card_id: str,
                  usage: dict, session_id: str = "", *,
                  model: str = "", agent: str = "", source: str = "",
-                 ts: str | None = None) -> dict:
+                 ts: str | None = None, goal_id: str = "", team: str = "",
+                 budget=None, budget_log=None, budget_root=None,
+                 budget_now=None) -> dict:
     """登记卡片 token 用量（三段映射第三段；usage 来自 meter.aggregate）。
 
     可选带 model/agent/source/ts 便于按模型计价与按 agent 归属。
+    T-1077：可选 goal_id/team + budget（默认 None 不启用）接入预算影子计量；
+    不启用时返回的 entry 键与旧版逐字段一致。
     """
     tokens = _usage_tokens(usage)
     entry = {
@@ -134,14 +168,31 @@ def record_usage(ledger_path: str | Path, card_id: str,
         entry["source"] = source
     if ts:
         entry["ts"] = ts
-    return append_entry(ledger_path, entry)
+    if goal_id:
+        entry["goal_id"] = goal_id
+    if team:
+        entry["team"] = team
+    written = append_entry(ledger_path, entry)
+    if budget not in (None, False):
+        result = _maybe_budget(written, card_id, budget=budget,
+                               budget_log=budget_log,
+                               budget_root=budget_root,
+                               goal_id=goal_id, team=team,
+                               budget_now=budget_now)
+        if result is not None:
+            written["_budget"] = {k: result.get(k) for k in
+                                  ("action", "over_dimensions",
+                                   "tripped", "used", "limits")}
+    return written
 
 
 def record_gateway_usage(ledger_path: str | Path, card_id: str,
                          response: dict, *, session_id: str = "",
                          agent: str = "beacon", model: str | None = None,
                          source: str = "llm_gateway", ts: str | None = None,
-                         memory_id: str = "", goal_id: str = "") -> dict:
+                         memory_id: str = "", goal_id: str = "",
+                         team: str = "", budget=None, budget_log=None,
+                         budget_root=None, budget_now=None) -> dict:
     """把一次真实 LLM 网关响应（含 usage）落成 card_usage 记账。
 
     真实形态（8326 网关）::
@@ -175,7 +226,20 @@ def record_gateway_usage(ledger_path: str | Path, card_id: str,
         entry["memory_id"] = memory_id
     if goal_id:
         entry["goal_id"] = goal_id
-    return append_entry(ledger_path, entry)
+    if team:
+        entry["team"] = team
+    written = append_entry(ledger_path, entry)
+    if budget not in (None, False):
+        result = _maybe_budget(written, card_id, budget=budget,
+                               budget_log=budget_log,
+                               budget_root=budget_root,
+                               goal_id=goal_id, team=team,
+                               budget_now=budget_now)
+        if result is not None:
+            written["_budget"] = {k: result.get(k) for k in
+                                  ("action", "over_dimensions",
+                                   "tripped", "used", "limits")}
+    return written
 
 
 def card_cost(ledger_path: str | Path, card_id: str) -> dict:

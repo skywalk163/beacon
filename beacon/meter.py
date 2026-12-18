@@ -270,3 +270,55 @@ def response_to_frame(response: dict, session_id: str, agent: str,
     if resolved_model:
         frame["model"] = resolved_model
     return frame
+
+
+# ---------------------------------------------------------------------------
+# T-1077 预算计量接入（可选；不改变既有计量口径与成本列）
+# ---------------------------------------------------------------------------
+
+def usage_tokens(usage_or_frame: dict) -> int:
+    """统一 token 口径（与账本 _usage_tokens 一致）：输入+输出+缓存读+缓存写。
+
+    兼容 meter 聚合键（turn_*）、账本键与统计帧嵌套（turn/session 取 turn）。
+    """
+    data = usage_or_frame if isinstance(usage_or_frame, dict) else {}
+    if isinstance(data.get("turn"), dict):
+        data = data["turn"]
+
+    def pick(*keys) -> int:
+        for key in keys:
+            if key in data and data[key] is not None:
+                try:
+                    return int(data[key] or 0)
+                except (TypeError, ValueError):
+                    return 0
+        return 0
+
+    return (pick("input_tokens", "turn_input_tokens")
+            + pick("output_tokens", "turn_output_tokens")
+            + pick("cache_read_tokens", "turn_cache_read_tokens")
+            + pick("cache_write_tokens", "turn_cache_write_tokens"))
+
+
+def meter_budget(frame_or_usage: dict, *, goal: str = "", team: str = "",
+                 agent: str | None = None, budget_config=None,
+                 budget_log=None, alerts_path="alerts.jsonl",
+                 log_file="beacon.log", root=None, config_path=None,
+                 circuit_breaker=None, now=None) -> dict:
+    """把一帧统计帧/usage 接入三级预算计量（可选入口，默认不被调用）。
+
+    不修改任何既有 meter 聚合/成本列口径，仅把 token 增量交给
+    ``beacon.budget.meter_usage`` 做影子预算判定。
+    """
+    from . import budget as budget_mod  # 延迟导入避免循环依赖
+
+    data = frame_or_usage if isinstance(frame_or_usage, dict) else {}
+    resolved_agent = agent if agent not in (None, "") else str(
+        data.get("agent") or "default")
+    return budget_mod.meter_usage(
+        tokens=usage_tokens(data), goal=goal or "default",
+        team=team or "default", agent=resolved_agent,
+        config=budget_config if isinstance(budget_config, dict) else None,
+        shadow_log=budget_log, alerts_path=alerts_path, log_file=log_file,
+        circuit_breaker=circuit_breaker, config_path=config_path, root=root,
+        now=now)

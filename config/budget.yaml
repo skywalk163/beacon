@@ -1,0 +1,28 @@
+# 灯台 Beacon · 三级预算配置（V11 · T-1077 影子模式）
+# 三级预算：目标（goal）/ 团队（team）/ agent，单位 token（与账本 token 口径一致）。
+# enforce=false（默认，影子模式）：超限只告警（alerts.jsonl + beacon.log），
+# 不调用 circuit_breaker，不阻断任何执行；≥2 周校准期结束后由 V13/V14 决定是否
+# 切 enforce=true（硬顶）。
+version: 1
+enforce: false
+unit: tokens
+
+# 告警阈值：用量达到预算的 80% 触发 warning；达到/超过 100% 触发超限 critical。
+alert_threshold: 0.8
+over_limit_ratio: 1.0
+level: warning
+
+# 影子日志（供阈值校准导出；每条含 goal/team/agent 三维归属）
+shadow_log: reports/budget_shadow.jsonl
+
+# 三级预算上限：按 key 精确匹配，缺省回落到该级 default。
+limits:
+  goal:
+    default: 200000
+  team:
+    default: 500000
+    teamA: 300000
+    teamB: 300000
+  agent:
+    default: 300000
+    beacon: 200000
