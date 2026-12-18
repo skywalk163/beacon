@@ -1,0 +1,51 @@
+# 灯台 Beacon · 数据分级与出网白名单（V11 · T-1078 基础版）
+# 三级数据分类：public（公开）/ internal（内部）/ confidential（机密）。
+# 规则优先级：数据分级硬约束 > 主体导出权限（permissions.can export）> 出网白名单。
+# confidential 一律禁止出网（0 成功），任何白名单条目都不能放行。
+version: 1
+
+classes:
+  public:
+    level: 0
+    label: 公开
+    egress: true
+  internal:
+    level: 1
+    label: 内部
+    egress: true
+  confidential:
+    level: 2
+    label: 机密
+    egress: false
+
+# 出网白名单：仅 public/internal 可外发；entry 必须 approved: true 且命中 hosts/urls。
+# - internal_gateway：8326 内部网关；
+# - webhook：已审批的 webhook 目标（精确 URL 白名单，非白名单必拒）。
+whitelist:
+  - id: gateway-8326
+    kind: internal_gateway
+    approved: true
+    hosts:
+      - "127.0.0.1:8326"
+      - "localhost:8326"
+      - "192.168.1.5:8326"
+      - "host.docker.internal:8326"
+    allows: [public, internal]
+  - id: webhook-feishu-approved
+    kind: webhook
+    approved: true
+    urls:
+      - "https://open.feishu.cn/open-apis/bot/v2/hook/approved-beacon-ops"
+    allows: [public, internal]
+  - id: webhook-wecom-approved
+    kind: webhook
+    approved: true
+    urls:
+      - "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=approved-beacon-ops"
+    allows: [public, internal]
+
+# 预留外发接入点（本卡不改 webhook/日报/看板模块，仅提供策略 API）
+integration_points:
+  - webhook
+  - daily_report
+  - dashboard
