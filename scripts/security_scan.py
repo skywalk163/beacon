@@ -67,6 +67,26 @@ PATTERN_RULES = (
      "api-key 路径文本（只含路径/文件名，非密钥值）"),
 )
 
+# 上下文字段白名单（T-1059）：高熵值出现在 JSON 的特定 key 值里，且值形态
+# 与该 key 的合法标识符形态**同时匹配**时，才判定为非密钥标识符。
+# 关键：必须「key 上下文 + hex/标识符形态」双条件命中——真密钥塞进 head
+# 字段（如 sk-xxx，非 40 位 hex）仍会被正则/高熵规则命中，不会借字段名绕过。
+GIT_SHA_KEYS = ("head", "base", "parent", "commit", "sha")
+LEASE_ID_KEYS = ("lease_id", "fence", "claim_fence", "result_fence")
+SYSTEM_ID_KEYS = ("memory_id", "task", "card_id", "agent")
+_KEY_SHAPE_RULES = (
+    (GIT_SHA_KEYS, re.compile(r"^[0-9a-fA-F]{40}$"),
+     "git SHA（40 位 hex）"),
+    (LEASE_ID_KEYS, re.compile(r"^[0-9a-fA-F]{32}$"),
+     "hive 租约 ID（32 位 hex）"),
+    (SYSTEM_ID_KEYS,
+     re.compile(r"^(?:T-\d+|mem-[A-Za-z0-9_.-]+|[a-z0-9][a-z0-9_.-]{0,63})$"),
+     "系统标识符"),
+)
+# 只认 JSON 风格相邻键值："head": "..." / 'lease_id': '...'
+_JSON_KV_RE = re.compile(
+    r"""["'](?P<key>[A-Za-z_][A-Za-z0-9_]*)["']\s*:\s*["'](?P<val>[^"']+)["']""")
+
 # 占位符/假值（即便在非白名单文件里也不当成真实泄漏；仍会显示）
 PLACEHOLDER_HINTS = (
     "your_", "your-", "example", "placeholder", "changeme", "change-me",
@@ -115,6 +135,18 @@ def _rel(path: Path, root: Path) -> str:
         return path.relative_to(root).as_posix()
     except ValueError:
         return path.as_posix()
+
+
+def _context_whitelist_reason(line: str, token: str) -> str:
+    """JSON key 上下文 + 形态双判定；命中返回白名单原因，否则空串。"""
+    for match in _JSON_KV_RE.finditer(line):
+        if match.group("val") != token:
+            continue
+        key = match.group("key")
+        for keys, shape, label in _KEY_SHAPE_RULES:
+            if key in keys and shape.fullmatch(token):
+                return f"上下文字段白名单：{key} 为 {label}，非密钥"
+    return ""
 
 
 def _match_whitelist(rel_path: str, whitelist) -> str:
@@ -219,7 +251,9 @@ def scan_text(text: str, rel_path: str = "<mem>", whitelist=None) -> list[dict]:
             entropy = _shannon_entropy(token)
             threshold = ENTROPY_HEX_THRESHOLD if is_hex else ENTROPY_THRESHOLD
             if entropy >= threshold and classes >= 2:
-                _add(line_no, "high_entropy_token", token)
+                ctx_reason = _context_whitelist_reason(line, token)
+                _add(line_no, "high_entropy_token", token,
+                     always_reason=ctx_reason)
     return findings
 
 

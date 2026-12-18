@@ -26,6 +26,21 @@ WHITELISTED tests/test_llm_reqtrace.py:40 [openai_sk] sk-*** (len=38) -- 测试�
 - 命中输出只给 `文件:行号` 与掩码（前缀+长度），不回显完整疑似密钥；发现非白名单泄露时退出码 `1`。
 - 白名单不是静默忽略：命中项仍逐条输出 `WHITELISTED` 与原因。
 
+### 2.1 上下文字段白名单（T-1059：git SHA / 租约 ID / 系统标识非密钥）
+
+高熵规则不能把合法的 hex 标识符当密钥。`scripts/security_scan.py::_context_whitelist_reason` 采用 **JSON key 上下文 + 值形态** 双条件白名单（两者同时满足才放行）：
+
+| key 上下文 | 值形态（必须完整匹配） | 含义 |
+|---|---|---|
+| `head` / `base` / `parent` / `commit` / `sha` | `^[0-9a-fA-F]{40}$` | git commit SHA |
+| `lease_id` / `fence` / `claim_fence` / `result_fence` | `^[0-9a-fA-F]{32}$` | hive 租约 / fencing token |
+| `memory_id` / `task` / `card_id` / `agent` | `T-<数字>` / `mem-...` / 小写字母数字 `._-` 标识符 | 系统标识符 |
+
+- 只认相邻的 JSON 键值（`"head": "..."`）；命中仍逐条输出 `WHITELISTED ... -- 上下文字段白名单：head 为 git SHA（40 位 hex），非密钥`，不静默跳过。
+- 覆盖 `reports/night-2026-12-17-nogateway/hive_results/*.json` 这类真值机产物，但**不按路径/长度一刀切**：同产物目录里不在白名单的 key（如 `blob`/`payload`）或无 key 上下文的裸 32/40 位 hex 仍判 `LEAK`；把真密钥塞进 `head` 字段（如 `sk-...`，非 40 位 hex）不满足形态条件，仍会命中 `openai_sk`/高熵规则。
+- 反证（2026-12-18 macOS 实跑）：合成 hive_result 产物（`head` 40hex + `lease_id` 32hex）→ `扫描文件 1 个；疑似泄露 0 条；白名单命中 2 条 ... 结果：OK（零非白名单泄露）` exit=0；同目录注入 `"head": "sk-<合成假密钥>"`（完整值不入文档） → `LEAK .../T-1014.json:2 [openai_sk] sk-*** (len=32)`，`结果：FAIL` exit=1。
+- 当前 beacon 仓真扫描（macOS，无真夜跑产物）：`python scripts/security_scan.py --root .` → `扫描文件 90 个；疑似泄露 0 条；白名单命中 43 条`、`结果：OK（零非白名单泄露）` exit=0；`tests/test_security_audit.py` 11 passed。
+
 ## 3. 越界写入审计真实输出
 
 允许自动写入范围：`goals/`、`drafts/`、`results/`、`reports/`、`state/`、`evidence/`、`beacon.log`、`alerts.jsonl`，以及 Hive 卡片 `tasks/<project>/T-<数字>.md`；其它路径一律视为越界。
