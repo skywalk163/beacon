@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from beacon import config as cfg_mod
+from beacon import credential as cred_mod
 from beacon import llm_client
 
 REPO = Path(__file__).resolve().parent.parent
@@ -223,3 +224,111 @@ def test_runbook_has_llm_gateway_watch_section():
     assert "llm_key_file: ~/.dsh/openai-gateway/api-key" in text
     assert "scheduler_setup.ps1 -Action Status" in text
     assert "### 6.4.3 验证记录" in text
+
+
+# -- T-1039：RunNow 凭据要求裁剪（网关兜底零 harness token 放行 / fail-closed） --
+
+class _EnvBackend:
+    """按环境变量名存值的假后端（复刻 credential.EnvBackend）。"""
+
+    name = "env"
+
+    def __init__(self, values: dict):
+        self.values = dict(values)
+
+    def available(self) -> bool:
+        return True
+
+    def get(self, spec):
+        return self.values.get(spec.env, "")
+
+
+def _credential_require_names(yaml_cfg: dict, env: dict, param: str = "") -> list[str]:
+    """镜像 scheduler_setup.ps1 T-1039 的 Get-BeaconCredentialRequireArgs 决策。
+
+    有 llm_model（网关兜底可用）→ 只要求 lightmem_token；
+    无 llm_model → 要求 lightmem_token + harness_token（fail-closed）。
+    """
+    mapped = _resolve_llm_settings(yaml_cfg, env, param)
+    model = str(mapped.get("BEACON_LLM_MODEL") or "").strip()
+    if model:
+        return ["lightmem_token"]
+    return ["lightmem_token", "harness_token"]
+
+
+_GW_MODEL = {"llm_model": "buddy/hy4flash-free"}
+
+
+def test_gateway_fallback_allows_zero_harness_token():
+    """网关兜底模式（有 llm_model，无 harness_token）→ 只 require lightmem，放行。"""
+    env = {}  # 零 harness token，也没有 llm_model env；模型来自 yaml
+    names = _credential_require_names(_GW_MODEL, env)
+    assert names == ["lightmem_token"]
+    # 真实 credential.require 只用 lightmem → 通过（不放宽 lightmem 要求）
+    backend = _EnvBackend({"BEACON_LIGHTMEM_TOKEN": "lm-token"})
+    values = cred_mod.require(names, backends=[backend], environ={})
+    assert values["BEACON_LIGHTMEM_TOKEN"] == "lm-token"
+
+
+def test_no_fallback_without_harness_token_still_blocked():
+    """无兜底（无 llm_model）+ 无 harness_token → 双凭据 require，缺 harness 拦下。"""
+    names = _credential_require_names({}, {})  # 无模型 → 直连模式
+    assert names == ["lightmem_token", "harness_token"]
+    backend = _EnvBackend({"BEACON_LIGHTMEM_TOKEN": "lm-token"})  # harness 缺失
+    with pytest.raises(cred_mod.CredentialMissing) as exc:
+        cred_mod.require(names, backends=[backend], environ={})
+    assert "BEACON_HARNESS_TOKEN" in str(exc.value)
+
+
+def test_lightmem_missing_blocked_even_with_fallback():
+    """网关兜底模式也不能放行 lightmem 缺失（收口强步骤不降级）。"""
+    names = _credential_require_names(_GW_MODEL, {})
+    assert names == ["lightmem_token"]
+    backend = _EnvBackend({})  # lightmem 也缺
+    with pytest.raises(cred_mod.CredentialMissing) as exc:
+        cred_mod.require(names, backends=[backend], environ={})
+    assert "BEACON_LIGHTMEM_TOKEN" in str(exc.value)
+
+
+def test_direct_mode_with_harness_present_passes():
+    """直连模式（无 llm_model）但 harness token 已配置 → 双凭据通过。"""
+    names = _credential_require_names({}, {})
+    assert names == ["lightmem_token", "harness_token"]
+    backend = _EnvBackend({
+        "BEACON_LIGHTMEM_TOKEN": "lm-token",
+        "BEACON_HARNESS_TOKEN": "hs-token",
+    })
+    values = cred_mod.require(names, backends=[backend], environ={})
+    assert set(values) == {"BEACON_LIGHTMEM_TOKEN", "BEACON_HARNESS_TOKEN"}
+
+
+def test_gateway_fallback_require_args_static_contract(ps1_text):
+    """ps1 静态契约：兜底分支只 --names lightmem_token，直连分支默认双凭据。"""
+    body = SCHEDULER_PS1.read_text(encoding="utf-8-sig")
+    assert "function Test-BeaconGatewayFallback" in body
+    assert "function Get-BeaconCredentialRequireArgs" in body
+    assert "'--require', '--names', 'lightmem_token'" in body
+    assert "return @('--require')" in body
+    # RunNow 实际使用动态参数，而不是写死双凭据
+    assert "$credRequireArgs = Get-BeaconCredentialRequireArgs" in body
+    assert "-m beacon.credential @credRequireArgs" in body
+    assert "-m beacon.credential --require *>> $LogPath" not in body
+
+
+def test_gateway_fallback_predicate_uses_only_model_name():
+    """兜底判定只看模型名（Resolve-BeaconLlmModel），不读取密钥内容。"""
+    body = SCHEDULER_PS1.read_text(encoding="utf-8-sig")
+    fn = body.split("function Test-BeaconGatewayFallback", 1)[1]
+    fn = fn.split("function Get-BeaconCredentialRequireArgs", 1)[0]
+    assert "Resolve-BeaconLlmModel" in fn
+    assert "BEACON_LLM_KEY" not in fn  # 不碰密钥值
+
+
+def test_credential_failure_alert_is_redacted(ps1_text):
+    """告警消息固定模板，不含任何 token 值/环境变量值。"""
+    alert_lines = [ln for ln in ps1_text.splitlines()
+                   if "credential.require 失败" in ln or "值守凭据缺失" in ln]
+    assert alert_lines
+    assert all("$env:BEACON_LIGHTMEM_TOKEN" not in ln
+               and "$env:BEACON_HARNESS_TOKEN" not in ln for ln in alert_lines)
+    assert "install_credentials.ps1 -Action Status" in ps1_text
