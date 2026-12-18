@@ -229,6 +229,7 @@ Get-Content "reports\night-$d\credentials.json"   # 脱敏：来源应是 creden
 |---|---|---|---|---|---|
 | 2026-12-17 | agent 在 Linux 开发机（fb98）——无 Windows 计划任务/Credential Manager | — | — | — | 未执行，移至 Windows 值机 |
 | 2026-12-18 | **Windows 值机（部分）**：lightmem token 已装 Credential Manager；harness token 无源 | 会话 `BEACON_*` 为空 | — | — | **阻塞**：harness token 缺失，preflight 不可能 5/5，未触发 |
+| 2026-12-18 | 开发机（macOS）合成 fixture `tests/test_unattended_gateway.py` | 合成 env 无 `BEACON_HARNESS_TOKEN`，LLM 网关已配 | 合成产物（tmp）：preflight degraded、日报、5 卡 | —（合成，非真触发） | **合成通过 6/6**；Windows `Start-ScheduledTask BeaconNightly` 真触发未执行（本机无 Windows 任务计划程序），不 mark 真触发通过 |
 
 ### 6.3.1 Windows 值机记录（2026-12-18）
 
@@ -318,6 +319,49 @@ RunNow 启动 `beacon run-night` 前会把解析到的 `llm_url / llm_model / ll
 |---|---|---|---|---|
 | 2026-12-18 | 开发机（macOS）+ 合成 fixture | `tests/test_scheduler_env.py`（yaml 示例、模型解析 env>yaml、非密钥脱敏、PS 脚本静态契约） | 待跑 | T-1027 verify 命令 |
 | 2026-12-18 | Windows 值机 | `.beacon-data/beacon.yaml` LLM 片段 + `scheduler_setup.ps1 -Action Status` 真输出 | 待值机执行 | 本机为 macOS，无 Windows 任务计划程序/pwsh，不伪造输出 |
+
+
+## 6.5 网关兜底无人值守复验（T-1028）
+
+合成 fixture 验收入口：
+
+```bash
+python -m pytest -q tests/test_unattended_gateway.py
+```
+
+覆盖（全部 mock/注入，不连真服务，不冒充真触发证据）：
+
+- **零 harness token + 网关已配**：会话 env 无 `BEACON_HARNESS_TOKEN`，
+  `BEACON_LLM_MODEL=buddy/hy4flash-free` + 8326 网关可达 →
+  `preflight` 6/6 且 `lightharness degraded fallback=llm_gateway`，`ensure_ready` 放行；
+- **凭据**：lightmem token 来自 `credential_manager`，不依赖 harness token；
+- **夜跑链路**：harness 传输不可达 → `decomposer` 走 `llm_client` 兜底（8326）产出 5 卡 →
+  派活/看门狗/收口 → 晨报「昨夜灯台值守：领 5 卡、完 5 张、失败 0 张」→
+  `alerts.jsonl` 不存在、无 alert/circuit 审计事件；
+- **trace 结构**：`llm_gateway` 条目 URL 为 `http://127.0.0.1:8326/v1/chat/completions`，
+  Bearer 密钥不落盘，无 60282/18444/compat/translate 痕迹；
+- **兜底未配**：不设 `BEACON_LLM_MODEL` 时 harness 红仍整体红（不放宽门槛）。
+
+### 6.5.1 真触发（Windows 值机）待办与已知缺口
+
+以下为 2026-12-18 开发机（macOS，doubao-mac）复验结论，**真触发尚未执行**：
+
+1. 值机执行 `Remove-Item Env:BEACON_HARNESS_TOKEN` →
+   `Start-ScheduledTask -TaskName BeaconNightly`，等结束后核对
+   `reports\night-<date>*/preflight.json`（lightharness degraded + llm_gateway OK）、
+   `credentials.json`（lightmem 来源 credential_manager）、8326 网关 trace 与晨报；
+2. **已知缺口 A**：`scripts/scheduler_setup.ps1 -Action RunNow` 仍调用
+   `python -m beacon.credential --require`（默认要求 lightmem_token + harness_token）；
+   零 harness token 时会在启动 run-night 前被凭据闸门拦下。需另开卡把
+   `--names lightmem_token`（网关兜底模式下）或 credential 的必填集合改为可配置；
+3. **已知缺口 B**：`beacon/llm_client.py` 的网关请求尚未写 `reqtrace`（当前只有
+   harness_client._post 记录）；`verify_nogateway.py` 仍按「零网关」口径验收，
+   网关兜底模式需要新的验收口径（或扩展 `verify_nogateway.py` / `llm_client`）；
+4. **已知缺口 C**：`beacon/config.py` 尚未把 yaml `llm_*` 映射到 `BEACON_LLM_*`（T-1027
+   paths 未含该文件）；定时器路径由 `scheduler_setup.ps1` 注入补位。
+
+> 真触发证据必须来自 Windows 任务计划程序；未执行前不得把合成 fixture 当
+> 真触发通过，也不得 mark 该真触发项为 done。
 
 ## 7. 连续值守稳定性与误拆率（T-1021）
 
