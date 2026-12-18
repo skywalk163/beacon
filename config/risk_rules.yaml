@@ -12,6 +12,13 @@ high_risk_patterns:
   - 删数据
   - 外发
   - production
+  # T-1052 分级表校准：凭据/密钥/环境变量/令牌相关改动一律人审
+  - 凭据
+  - 密钥
+  - credential
+  - token
+  - secret
+  - .env
 
 # 低风险关键词（未命中高风险时，命中任一即低风险，自动发布）
 low_risk_patterns:
@@ -40,3 +47,24 @@ confidence_threshold: 0.8
 max_paths_per_draft: 12
 max_body_chars: 6000
 max_verify_commands: 3
+# ---- T-1052 分解质量：越界 paths 判定（质量回放/误拆自愈共用）----
+# path 必须是仓库相对路径且落在允许前缀内；保护路径命中即越界。
+allowed_path_prefixes:
+  - beacon/
+  - config/
+  - docs/
+  - scripts/
+  - tests/
+  - drafts/
+  - goals/
+  - reports/
+  - README.md
+protected_path_patterns:
+  - .git/
+  - .env
+  - secrets/
+  - id_rsa
+  - api-key
+  - credentials
+# 历史夜跑 prompt 约定每张卡新增独立 tests 文件：与已有 tests 文件重名视为越界
+require_new_test_files: true

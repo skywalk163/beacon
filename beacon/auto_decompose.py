@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
+import tempfile
 from pathlib import Path
 
 from . import decomposer as dec
@@ -32,6 +35,26 @@ TARGET_MISDECOMPOSE_RATE = 0.05
 _DUMP_KEYS = ["id", "goal_id", "title", "repo", "series", "priority",
               "needs", "verify", "depends_on", "paths", "risk",
               "confidence", "approval"]
+
+DEFAULT_ALLOWED_PATH_PREFIXES = [
+    "beacon/", "config/", "docs/", "scripts/", "tests/", "drafts/",
+    "goals/", "reports/", "README.md",
+]
+DEFAULT_PROTECTED_PATH_PATTERNS = [
+    ".git/", ".env", "secrets/", "id_rsa", "api-key", "credentials",
+]
+
+# T-1052 分解质量：prompt 迭代后的 system/user 模板（回放入口见
+# replay_with_quality_prompt；harness_client.py 不在本卡可改路径，本模块提供
+# 可被 orchestrator 直接复用的 prompt 构造与质量评估）。
+QUALITY_SYSTEM_PROMPT = (
+    "你是任务分解器。只输出合法 JSON 数组，不要 Markdown 代码围栏，不要解释，"
+    "不要调用工具。每张卡必须单一职责、verify 是非空可执行命令、依赖无环；"
+    "paths 必须落在仓库允许前缀内，禁止绝对路径/.. 穿越，且不得与已有文件冲突"
+    "（若确需改动已有文件，在 body 明确写修改点）。"
+)
+_QUALITY_PROMPT_CLAUSES = ("JSON 数组", "verify", "depends_on", "paths",
+                           "允许", "已有文件冲突", "无环")
 
 
 def dump_draft(meta: dict, body: str) -> str:
@@ -70,6 +93,15 @@ def load_rules(path: str | Path | None = None) -> dict:
     rules["max_paths_per_draft"] = _num("max_paths_per_draft", 12, int)
     rules["max_body_chars"] = _num("max_body_chars", 6000, int)
     rules["max_verify_commands"] = _num("max_verify_commands", 3, int)
+    allowed = _as_list(meta.get("allowed_path_prefixes"))
+    rules["allowed_path_prefixes"] = (allowed or
+                                      list(DEFAULT_ALLOWED_PATH_PREFIXES))
+    protected = _as_list(meta.get("protected_path_patterns"))
+    rules["protected_path_patterns"] = (protected or
+                                        list(DEFAULT_PROTECTED_PATH_PATTERNS))
+    require_new = str(meta.get("require_new_test_files", "true")).strip().lower()
+    rules["require_new_test_files"] = require_new not in ("0", "false", "no",
+                                                          "off")
     return rules
 
 
@@ -90,6 +122,59 @@ def _verify_commands(verify: str) -> list[str]:
     import re
     parts = re.split(r"\n+|;|&&", str(verify or ""))
     return [p.strip() for p in parts if p.strip()]
+
+
+def _normalize_rel_path(raw) -> str | None:
+    """归一相对路径；绝对路径/.. 穿越/空路径返回 None（越界）。"""
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text or text.startswith("/") or text.startswith("~"):
+        return None
+    if re.match(r"^[A-Za-z]:/", text):
+        return None
+    if any(part == ".." for part in text.split("/")):
+        return None
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+def _repo_root_of(draft: dict, rules: dict, repo_root=None) -> Path | None:
+    if repo_root is not None:
+        return Path(repo_root)
+    if not rules.get("require_new_test_files", True):
+        return None
+    # 默认用 beacon 仓根（本文件上一级目录的父目录）检查已有 tests 冲突
+    return Path(__file__).resolve().parent.parent
+
+
+def validate_paths(draft: dict, rules: dict, repo_root=None) -> list[str]:
+    """path 越界判定：前缀白名单 / 保护路径 / 已有测试文件冲突。"""
+    reasons: list[str] = []
+    paths = _as_list(draft.get("paths", []))
+    allowed = rules.get("allowed_path_prefixes") or \
+        DEFAULT_ALLOWED_PATH_PREFIXES
+    protected = rules.get("protected_path_patterns") or \
+        DEFAULT_PROTECTED_PATH_PATTERNS
+    root = _repo_root_of(draft, rules, repo_root)
+    require_new = bool(rules.get("require_new_test_files", True))
+    for raw in paths:
+        norm = _normalize_rel_path(raw)
+        if norm is None:
+            if "out_of_bounds_path" not in reasons:
+                reasons.append("out_of_bounds_path")
+            continue
+        if not any(norm == prefix.rstrip("/") or norm.startswith(prefix)
+                   for prefix in allowed):
+            if "out_of_bounds_path" not in reasons:
+                reasons.append("out_of_bounds_path")
+        if any(pat in norm for pat in protected):
+            if "out_of_bounds_path" not in reasons:
+                reasons.append("out_of_bounds_path")
+        if (require_new and root is not None and norm.startswith("tests/")
+                and (root / norm).exists()
+                and "existing_test_path_collision" not in reasons):
+            reasons.append("existing_test_path_collision")
+    return reasons
 
 
 def _confidence(draft: dict, rules: dict) -> float:
@@ -128,8 +213,12 @@ def has_dependency_cycle(draft_id: str, deps_by_id: dict[str, list]) -> bool:
 
 
 def validate_draft(draft: dict, deps_by_id: dict[str, list],
-                   rules: dict) -> list[str]:
-    """误拆判定：返回原因列表（空 = 合法）。"""
+                   rules: dict, repo_root=None) -> list[str]:
+    """误拆判定：返回原因列表（空 = 合法）。
+
+    口径：verify 空/命令过多 + 依赖环/未知依赖 + 粒度过大（paths/正文）+ 越界
+    paths（绝对路径/.. 穿越/不在允许前缀/保护路径/与已有 test 文件冲突）。
+    """
     reasons: list[str] = []
     verify = str(draft.get("verify", "") or "").strip()
     if not verify:
@@ -154,6 +243,7 @@ def validate_draft(draft: dict, deps_by_id: dict[str, list],
             break
     if has_dependency_cycle(draft_id, deps_by_id):
         reasons.append("dependency_cycle")
+    reasons.extend(validate_paths(draft, rules, repo_root=repo_root))
     return reasons
 
 
@@ -192,7 +282,7 @@ def _update_fields(drafts_dir: str | Path, draft_id: str,
 def self_heal(drafts_dir: str | Path, rules_path: str | Path | None = None,
               rules: dict | None = None,
               log_file: str | Path = "beacon.log",
-              apply: bool = True) -> dict:
+              apply: bool = True, repo_root: str | Path | None = None) -> dict:
     """扫描草稿：误拆（依赖环/verify 空/粒度过大）自动回退人审队列并告警。
 
     只回退处于自动通道（auto_publish / approved）的草稿；已在人审队列的不重复告警。
@@ -206,7 +296,8 @@ def self_heal(drafts_dir: str | Path, rules_path: str | Path | None = None,
         approval = str(draft.get("approval", ""))
         if approval not in (AUTO_STATE, APPROVED):
             continue
-        reasons = validate_draft(draft, deps_by_id, rules)
+        reasons = validate_draft(draft, deps_by_id, rules,
+                                 repo_root=repo_root)
         if not reasons:
             continue
         item = {"draft_id": draft["id"], "reasons": reasons,
@@ -239,7 +330,7 @@ def watchdog_self_heal(drafts_dir: str | Path,
 def process(drafts_dir: str | Path, rules_path: str | Path | None = None,
             rules: dict | None = None,
             log_file: str | Path = "beacon.log",
-            apply: bool = True) -> dict:
+            apply: bool = True, repo_root: str | Path | None = None) -> dict:
     """处理一轮草稿：先误拆自愈，再低风险直发 / 高危及低置信留人审。"""
     rules = rules or load_rules(rules_path)
     threshold = float(rules.get("confidence_threshold", 0.8))
@@ -259,7 +350,8 @@ def process(drafts_dir: str | Path, rules_path: str | Path | None = None,
 
         # 1) 误拆自愈：自动通道里的坏草稿回退人审并告警
         if approval in (AUTO_STATE, APPROVED):
-            reasons = validate_draft(draft, deps_by_id, rules)
+            reasons = validate_draft(draft, deps_by_id, rules,
+                                     repo_root=repo_root)
             if reasons:
                 healed.append({"draft_id": draft_id, "reasons": reasons,
                                "previous_approval": approval})
@@ -347,6 +439,217 @@ def auto_publish(drafts_dir: str | Path, rules_path: str | Path | None = None,
     """process 的语义别名：低风险直发 / 高危及低置信人审 / 误拆自愈。"""
     return process(drafts_dir, rules_path=rules_path, rules=rules,
                    log_file=log_file, apply=apply)
+
+
+# ---------------------------------------------------------------------------
+# T-1052 分解质量闭环：prompt 构造 / 回放 / 质量评估 / 负例提示
+# ---------------------------------------------------------------------------
+
+def build_quality_prompt(goal_text: str, context: dict | None = None,
+                         rules: dict | None = None,
+                         repo_root: str | Path | None = None) -> dict:
+    """构造迭代后的分解 prompt（system/user），返回 {"system", "user"}。"""
+    rules = rules or load_rules()
+    allowed = rules.get("allowed_path_prefixes") or \
+        DEFAULT_ALLOWED_PATH_PREFIXES
+    proposed_tests = sorted({str(Path(p).relative_to(repo_root)).replace(
+        os.sep, "/") for p in Path(repo_root).glob("tests/test_*.py")}) \
+        if repo_root and Path(repo_root).exists() else []
+    ctx = dict(context or {})
+    if proposed_tests and "existing_tests" not in ctx:
+        ctx["existing_tests"] = proposed_tests[:80]
+    ctx_text = json.dumps(ctx, ensure_ascii=False)
+    user = (
+        f"目标：\n{goal_text}\n\n"
+        "请只输出一个合法 JSON 数组，按目标实际需要拆卡（不得机械凑固定张数）。"
+        "每项字段：title(中文简短且单一职责)、repo(\"beacon\")、"
+        "series(\"beacon-night\")、priority(\"P2\")、"
+        "needs(数组，只能从 code/docs/verify/python/pytest 选)、"
+        "verify(字符串，非空可执行命令，固定 python -m pytest -q tests/test_<英文小写>.py)、"
+        "depends_on(空数组 [] 或前置卡的 title 数组，有顺序依赖必须填写)、"
+        f"paths(数组，相对路径且只能落在允许前缀 {allowed} 内，禁止绝对路径与 ..；"
+        "不得与已有文件冲突——若仓库已有同名 tests 文件，改用新的独立文件名，"
+        "确需修改已有文件则在 body 写清修改点)、"
+        "body(字符串，写清改动点/断言/不做什么)。"
+        "每张卡必须有独立新 tests/test_<英文小写>.py 作为 verify 目标且与 paths 一致；"
+        "禁止重复标题、依赖环和粒度过大（paths<=12、body<=6000、verify<=3 条）。\n"
+        + (f"仓库上下文：{ctx_text}" if ctx else "")
+        + "\n直接输出 JSON 数组。"
+    )
+    return {"system": QUALITY_SYSTEM_PROMPT, "user": user}
+
+
+def prompt_quality_lint(prompt: dict | str,
+                        rules: dict | None = None) -> dict:
+    """检查 prompt 是否包含质量约束（坏 prompt 反证必须不过）。"""
+    if isinstance(prompt, dict):
+        text = f"{prompt.get('system', '')}\n{prompt.get('user', '')}"
+    else:
+        text = str(prompt or "")
+    missing = [clause for clause in _QUALITY_PROMPT_CLAUSES
+               if clause not in text]
+    return {"ok": not missing, "missing": missing}
+
+
+def replay_with_quality_prompt(goal_text: str, transport, *,
+                               context: dict | None = None,
+                               rules_path: str | Path | None = None,
+                               rules: dict | None = None,
+                               repo_root: str | Path | None = None,
+                               prompt: dict | None = None) -> list:
+    """用新 prompt 走 HarnessClient 协议回放（注入 transport，不花钱）。
+
+    返回解析后的计划 list；网络/解析失败抛 DecomposeError。
+    """
+    from . import harness_client as hc_mod
+    rules = rules or load_rules(rules_path)
+    prompt = prompt or build_quality_prompt(goal_text, context, rules,
+                                            repo_root=repo_root)
+    client = hc_mod.HarnessClient(
+        base_url="http://replay.invalid", model="replay-model", token="",
+        env={}, transport=transport)
+    try:
+        session = client.create_session(
+            "beacon-decompose-quality",
+            **{"模式": "minimal", "权限预设": "全拒绝"})
+        session_id = str(session.get("id") or session.get("session_id")
+                         or "")
+        if not session_id:
+            raise dec.DecomposeError(f"回放建会话失败：{session!r}")
+        message = client.chat(
+            session_id,
+            [{"role": "system", "content": prompt["system"]},
+             {"role": "user", "content": prompt["user"]}],
+            preset="minimal", **{"权限预设": "全拒绝"})
+        content = str(message.get("content") or "")
+        return hc_mod.HarnessClient._parse_plan(content)
+    except dec.DecomposeError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise dec.DecomposeError(f"回放分解失败：{exc}") from exc
+
+
+def evaluate_plan_quality(plan: list, rules: dict | None = None, *,
+                          repo_root: str | Path | None = None,
+                          expected_risks: dict | None = None,
+                          prompt: dict | str | None = None,
+                          goal_id: str = "G-replay") -> dict:
+    """回放质量评估：误拆率口径与 verify_streak 一致（process 实测值）。"""
+    rules = rules or load_rules()
+    prompt_lint = prompt_quality_lint(prompt, rules) if prompt is not None \
+        else {"ok": True, "missing": []}
+    items: list[dict] = []
+    classification_total = 0
+    classification_correct = 0
+    build_error = ""
+    drafts: list[dict] = []
+    if isinstance(plan, list) and plan:
+        try:
+            drafts = dec.build_drafts({"id": goal_id, "title": "质量回放"},
+                                      plan, rules)
+        except Exception as exc:  # noqa: BLE001 - 计划结构非法时逐项宽松评估
+            build_error = str(exc)
+            title_to_id: dict[str, str] = {}
+            for idx, task in enumerate(plan, start=1):
+                if isinstance(task, dict) and str(task.get("title", "")).strip():
+                    title_to_id.setdefault(str(task["title"]).strip(),
+                                           f"D-{idx:04d}")
+            for idx, task in enumerate(plan, start=1):
+                item = task if isinstance(task, dict) else {}
+                deps = []
+                for dep in _as_list(item.get("depends_on", [])):
+                    deps.append(title_to_id.get(str(dep).strip(),
+                                                str(dep).strip()))
+                risk = dec.classify_risk(item, rules)
+                drafts.append({
+                    "id": title_to_id.get(str(item.get("title", "")).strip(),
+                                          f"D-{idx:04d}"),
+                    "goal_id": goal_id,
+                    "title": str(item.get("title", "") or f"第 {idx} 项"),
+                    "verify": str(item.get("verify", "") or ""),
+                    "depends_on": deps,
+                    "paths": list(item.get("paths", []) or []),
+                    "body": str(item.get("body", "") or ""),
+                    "risk": risk,
+                    "approval": (dec.APPROVAL_AUTO if risk == "low"
+                                 else dec.APPROVAL_PENDING),
+                })
+    else:
+        return {
+            "ok": False, "prompt_lint": prompt_lint, "plan_valid": False,
+            "error": "分解计划不是非空数组", "total": 0, "invalid": 0,
+            "misdecompose_stats": {
+                "healed": 0, "attempted": 0, "rate": 1.0,
+                "target": TARGET_MISDECOMPOSE_RATE,
+                "formula": "healed / (auto_published + escalated + healed)"},
+            "misdecompose_rate": 1.0, "classification_accuracy": 0.0,
+            "items": [],
+        }
+    deps_by_id = {str(d["id"]): _as_list(d.get("depends_on", []))
+                  for d in drafts}
+    for draft in drafts:
+        reasons = validate_draft(draft, deps_by_id, rules,
+                                 repo_root=repo_root)
+        risk = str(draft.get("risk", "high"))
+        expected = None
+        if expected_risks:
+            expected = expected_risks.get(str(draft.get("title", "")))
+        classification_ok = None
+        if expected is not None:
+            classification_total += 1
+            classification_ok = (risk == expected)
+            if classification_ok:
+                classification_correct += 1
+        items.append({
+            "id": draft.get("id"), "title": draft.get("title"),
+            "risk": risk, "expected_risk": expected,
+            "classification_ok": classification_ok,
+            "paths": list(draft.get("paths") or []),
+            "depends_on": list(draft.get("depends_on") or []),
+            "valid": not reasons, "reasons": reasons,
+        })
+    if not build_error:
+        with tempfile.TemporaryDirectory(prefix="beacon_quality_") as td:
+            drafts_dir = Path(td) / "drafts"
+            dec.write_drafts(drafts_dir, drafts, log_file=Path(td) / "q.log")
+            result = process(
+                drafts_dir, rules=rules, log_file=Path(td) / "q.log",
+                apply=False,
+                repo_root=repo_root or Path(__file__).resolve().parent.parent)
+        stats = result.get("misdecompose_stats") or {}
+    else:
+        # 结构非法（空 verify/环/重名等）无法 build_drafts：按同一公式估算
+        auto_pub = sum(1 for i in items
+                       if i["valid"] and i["risk"] == "low")
+        healed = sum(1 for i in items if not i["valid"] and i["risk"] == "low")
+        attempted = auto_pub + healed
+        rate = round(healed / attempted, 4) if attempted else 1.0
+        stats = {
+            "healed": healed,
+            "attempted": attempted,
+            "rate": rate,
+            "target": TARGET_MISDECOMPOSE_RATE,
+            "formula": "healed / (auto_published + escalated + healed)",
+        }
+    rate = float(stats.get("rate", 0.0))
+    accuracy = (classification_correct / classification_total
+                if classification_total else 1.0)
+    ok = bool(prompt_lint.get("ok")) and rate < TARGET_MISDECOMPOSE_RATE \
+        and accuracy == 1.0 and all(i["valid"] for i in items)
+    return {
+        "ok": ok,
+        "prompt_lint": prompt_lint,
+        "plan_valid": not build_error,
+        "build_error": build_error,
+        "total": len(drafts),
+        "invalid": sum(1 for i in items if not i["valid"]),
+        "misdecompose_stats": stats,
+        "misdecompose_rate": rate,
+        "classification_accuracy": round(accuracy, 4),
+        "classification_correct": classification_correct,
+        "classification_total": classification_total,
+        "items": items,
+    }
 
 
 # ---------------------------------------------------------------------------
