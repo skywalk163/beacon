@@ -259,6 +259,22 @@ Get-Content "reports\night-$d\credentials.json"   # 脱敏：来源应是 creden
 - `BEACON_LLM_MODEL=buddy/hy4flash-free`（**必须显式设**，否则兜底不启用——llm_client 刻意不静默回退）；
 - 实测 `llm_client.chat()` 返回合法分解 JSON；`beacon preflight` 目前仍判红（见上，待卡修）。
 
+### 6.3.3 真触发实证（2026-12-18 11:00，win10）
+
+**已真做**（`Start-ScheduledTask -TaskName BeaconNightly`，LastRunTime 2026-12-18 10:59:59）：
+- 纯配置（清空所有 BEACON_* env）、零 harness token 下 `beacon preflight` **6/6 通过（降级1）**：
+  lightharness `[DEG] fallback=llm_gateway`，llm_gateway `8326/v1/models HTTP200 models=67 buddy/hy4flash-free 可用`，
+  hive/lightmem/hiveteam/gitea 全 OK。
+- `credential.require` 网关兜底模式（仅 lightmem_token）通过，lightmem 来源 env 长度38。
+- `beacon run-night` 退出 code=0（scheduler.log 实证）：网关兜底分解出 D-0001~0005，
+  发布为 T-1042~1046（hive 中 ready），晨报已写。
+
+**未达标项（发卡 T-1047 修）**：
+- 任务 `LastTaskResult=1`，且没有 `night-2026-12-18*` 归档目录、没有 verify_nogateway.json/网关 trace 证据。
+- 根因：scheduler_setup.ps1 RunNow 调的是裸 `python -m beacon.cli run-night`（CLI 一轮），
+  不是 `scripts/run_night.sh`（后者才做归档+双 verify），所以夜跑成功但无可验收产物链。
+- T-1047 把 RunNow 改为调 run_night.sh 完整链路后重触发收口。
+
 自动化覆盖（不替代真触发）：`tests/test_scheduled_run.py` 用合成 fixture 覆盖
 「空会话 env → 持久化凭据 → preflight 5/5 → 夜跑达标 → 产物布局 → 预检失败真发告警」。
 真触发证据必须来自 Windows 任务计划程序，禁止用 mock 冒充。

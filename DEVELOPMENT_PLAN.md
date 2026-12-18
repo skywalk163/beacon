@@ -58,6 +58,12 @@
 > harness_token，零 token 会被拦；B) llm_client 网关请求未写 reqtrace、verify_nogateway 不认合法
 > 8326 网关兜底；C) config.py 的 llm_*→env 映射缺失（X-2 越界未改）。Y-1/2/3 逐个补齐，
 > Y-4 再做 Windows 值机真触发（零 harness token + 网关兜底）。T-1029 是 lightharness 原生编译卡，与 beacon 无关。
+>
+> **V7 已 land + 真触发实证（2026-12-18 11:00）**：T-1038~1041 全部 land 进 main。Windows 值机真触发
+> BeaconNightly：preflight 6/6 degraded 绿（纯配置零 harness token）、run-night code=0、网关兜底分解
+> 5 卡（T-1042~1046 已发布）——无人值守**核心链路真跑通**。但 RunNow 调裸 CLI run-night 不做归档+verify，
+> 任务 result=1、无 night 归档目录/verify 证据。**V8（T-1047）**：RunNow 改调 run_night.sh 完整链路
+> （归档+双 verify），重新真触发收口，拿到「任务 result=0 + verify_nogateway ok=true + 8326 trace」的最终证据。
 
 ## 二、实施阶段（会话数口径）
 
