@@ -24,6 +24,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from . import reqtrace
+
 DEFAULT_URL = "http://127.0.0.1:8326/v1"
 DEFAULT_KEY_FILE = Path.home() / ".dsh" / "openai-gateway" / "api-key"
 DEFAULT_TIMEOUT = 60.0
@@ -99,6 +101,20 @@ def chat(system: str, user: str, *,
     payload = {"model": config["model"],
                "messages": [{"role": "system", "content": system},
                             {"role": "user", "content": user}]}
+
+    # T-1040：与 harness_client 同口径写 reqtrace（service=llm_gateway）。
+    # reqtrace.record 只记 URL / header 名 / payload 字段名 / response 字段名，
+    # 密钥值绝不落盘（headers 的 Authorization 值、payload 正文都不写）。
+    traced = False
+
+    def _trace(response):
+        nonlocal traced
+        if traced:
+            return
+        reqtrace.record("llm_gateway", url, headers, payload, response,
+                        env=env)
+        traced = True
+
     try:
         if transport is not None:
             data = transport(url, payload, headers, config["timeout"])
@@ -117,6 +133,7 @@ def chat(system: str, user: str, *,
             if not isinstance(data, dict):
                 raise LLMError(f"网关响应结构异常：{data!r:.200}",
                                code="bad_response")
+        _trace(data)  # 成功：记真实响应字段名
         choices = data.get("choices") or []
         if not choices:
             raise LLMError(f"网关响应缺 choices：{str(data)[:200]}",
@@ -126,12 +143,15 @@ def chat(system: str, user: str, *,
         if not content.strip():
             raise LLMError("模型返回空内容", code="empty_content")
         return content
-    except LLMError:
+    except LLMError as exc:
+        _trace({"error": exc.code})  # 失败：只记错误字段名，不含值
         raise
     except urllib.error.HTTPError as exc:
+        _trace({"error": "http_error"})
         body = exc.read()[:200] if hasattr(exc, "read") else b""
         raise LLMError(f"网关 HTTP {exc.code}：{body!r}",
                        code="http_error", detail=str(exc.code)) from exc
     except Exception as exc:  # noqa: BLE001
+        _trace({"error": "request_error"})
         raise LLMError(f"网关调用失败：{exc}",
                        code="request_error") from exc

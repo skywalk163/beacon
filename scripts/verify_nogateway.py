@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -54,6 +55,12 @@ import verify_night_run as p0_mod  # noqa: E402
 GATEWAY_PORTS = {60282, 18444}
 LIGHTMEM_NATIVE_PORT = 18443
 GATEWAY_URL_MARKERS = ("gateway", "compat", "translate", "proxy")
+
+# T-1040：LLM 模型网关兜底（合法）。8326 是 OpenAI 兼容模型网关，
+# 不是 60282/18444 那类协议翻译兼容网关——绝不加进 GATEWAY_PORTS。
+LLM_GATEWAY_SERVICE = "llm_gateway"
+LLM_GATEWAY_URL_ENV = "BEACON_LLM_URL"
+LLM_GATEWAY_DEFAULT_PORT = 8326
 
 HARNESS_NATIVE_HEADERS = {"x-auth-token"}
 LIGHTMEM_NATIVE_PAYLOAD_KEYS = {
@@ -99,6 +106,22 @@ def _is_gateway_url(url: str) -> bool:
     if any(marker in low for marker in GATEWAY_URL_MARKERS):
         return True
     return _url_port(url) in GATEWAY_PORTS
+
+
+def _is_legal_llm_gateway_url(url: str, llm_url: str = "") -> bool:
+    """T-1040：判定一条 llm_gateway trace 的 URL 是否为合法模型网关兜底。
+
+    合法 = URL base 为 BEACON_LLM_URL（缺省 8326）且路径以 /v1/chat/completions
+    结尾；同时不得命中协议翻译兼容网关端口（60282/18444）——8326 是模型网关，
+    不在 GATEWAY_PORTS 里。
+    """
+    if not url or "/v1/chat/completions" not in str(url):
+        return False
+    if _url_port(url) in GATEWAY_PORTS:
+        return False
+    base = str(llm_url or "").rstrip("/")
+    expected = base or f"http://127.0.0.1:{LLM_GATEWAY_DEFAULT_PORT}/v1"
+    return str(url).rstrip("/").startswith(expected.rstrip("/"))
 
 
 def _find_key_recursive(obj, key: str):
@@ -174,11 +197,20 @@ def _keys_of(entry: dict, key: str) -> set[str] | None:
 
 def _service_of(entry: dict) -> str:
     service = str(entry.get("service") or entry.get("kind") or "").lower()
+    # T-1040：llm_gateway 必须优先识别——它也是 /v1/chat/completions，
+    # 若落到下面的 URL 分支会被误判成 lightharness（再用 x-auth-token 口径
+    # 检查 Bearer 头，导致合法模型网关兜底假红）。
+    if LLM_GATEWAY_SERVICE in service:
+        return LLM_GATEWAY_SERVICE
     if "harness" in service:
         return "lightharness"
     if "lightmem" in service or "memory" in service:
         return "lightmem"
     url = str(entry.get("url") or "")
+    # URL 兜底：仅当命中 llm 网关默认/指定端口才归 llm_gateway。
+    if _url_port(url) == LLM_GATEWAY_DEFAULT_PORT \
+            and "/v1/chat/completions" in url:
+        return LLM_GATEWAY_SERVICE
     if "/v1/chat/completions" in url or "/api/sessions" in url:
         return "lightharness"
     if "/memories" in url:
@@ -186,17 +218,27 @@ def _service_of(entry: dict) -> str:
     return service
 
 
-def _check_request_trace(root: Path) -> dict:
+def _check_request_trace(root: Path, *, llm_url: str = "",
+                         harness_fallback_ok: bool = False) -> dict:
+    """核查请求 trace。
+
+    T-1040：新增 llm_gateway 合法判定。harness 原生请求证据缺失时，若
+    ``harness_fallback_ok``（harness 探针 degraded + 合法 llm_gateway 兜底请求）
+    为真，则不判红——网关兜底夜跑本就没有 lightharness 直连请求。
+    """
     reasons: list[str] = []
     entries, source, present = _load_request_trace(root)
     if not present:
         return {
             "present": False, "source": "", "entries": 0,
             "harness_requests": 0, "lightmem_requests": 0,
+            "llm_gateway_requests": 0, "llm_gateway_legal": 0,
             "reasons": ["nogateway:request_trace_missing"],
         }
     harness_n = 0
     lightmem_n = 0
+    llm_gateway_n = 0
+    llm_gateway_legal = 0
     for idx, entry in enumerate(entries):
         if "_invalid_line" in entry:
             reasons.append(
@@ -207,10 +249,6 @@ def _check_request_trace(root: Path) -> dict:
         if not url:
             reasons.append(f"nogateway:request_url_missing:#{idx}")
             continue
-        if _is_gateway_url(url):
-            reasons.append(
-                f"nogateway:gateway_url_detected:{service or 'unknown'}:{url}")
-            # 不 continue：仍继续核查 headers/字段，便于一次性暴露全部缺口
         header_names = _header_names(entry)
         payload_keys = _keys_of(entry, "payload_keys")
         if payload_keys is None:
@@ -219,49 +257,66 @@ def _check_request_trace(root: Path) -> dict:
         if response_keys is None:
             response_keys = _keys_of(entry, "response") or set()
 
-        if service == "lightharness":
-            harness_n += 1
-            # 原生鉴权头 X-Auth-Token；出现 Authorization 视为 Bearer 翻译痕迹
-            if not header_names:
-                reasons.append(f"nogateway:harness_headers_missing:#{idx}")
+        if service == LLM_GATEWAY_SERVICE:
+            llm_gateway_n += 1
+            # 合法模型网关：URL 必须是 BEACON_LLM_URL(默认 8326)/v1/chat/completions；
+            # 合法条目不计 gateway_url（它是合法兜底，不是违规兼容网关）。
+            if _is_legal_llm_gateway_url(url, llm_url):
+                llm_gateway_legal += 1
             else:
-                if "x-auth-token" not in header_names:
-                    reasons.append(
-                        f"nogateway:harness_x_auth_token_missing:#{idx}")
-                if "authorization" in header_names:
-                    reasons.append(
-                        f"nogateway:harness_bearer_header_trace:#{idx}")
-            if "/v1/chat/completions" in url and "session_id" not in payload_keys:
                 reasons.append(
-                    f"nogateway:harness_session_id_missing:#{idx}")
-        elif service == "lightmem":
-            lightmem_n += 1
-            port = _url_port(url)
-            if port != LIGHTMEM_NATIVE_PORT:
-                reasons.append(
-                    f"nogateway:lightmem_port_not_{LIGHTMEM_NATIVE_PORT}:"
-                    f"{port or 'missing'}")
-            missing = LIGHTMEM_NATIVE_PAYLOAD_KEYS - payload_keys
-            if missing:
-                reasons.append(
-                    "nogateway:lightmem_legacy_schema:"
-                    + ",".join(sorted(missing)))
-            legacy = LIGHTMEM_FORBIDDEN_KEYS & payload_keys
-            if legacy:
-                reasons.append(
-                    "nogateway:lightmem_translation_trace:"
-                    + ",".join(sorted(legacy)))
-            if response_keys and "memory_id" not in response_keys:
-                reasons.append(
-                    f"nogateway:lightmem_response_memory_id_missing:#{idx}")
+                    f"nogateway:llm_gateway_url_illegal:#{idx}:{url}")
+            # 模型网关用 Authorization Bearer（合法），payload 带 model/messages；
+            # 不套 harness 的 x-auth-token / session_id 口径。显式翻译痕迹仍禁。
         else:
-            reasons.append(f"nogateway:unknown_service:#{idx}:{service}")
+            # 非 llm_gateway 的条目才走原「协议翻译兼容网关」禁令。
+            if _is_gateway_url(url):
+                reasons.append(
+                    f"nogateway:gateway_url_detected:{service or 'unknown'}:{url}")
+            if service == "lightharness":
+                harness_n += 1
+                if not header_names:
+                    reasons.append(f"nogateway:harness_headers_missing:#{idx}")
+                else:
+                    if "x-auth-token" not in header_names:
+                        reasons.append(
+                            f"nogateway:harness_x_auth_token_missing:#{idx}")
+                    if "authorization" in header_names:
+                        reasons.append(
+                            f"nogateway:harness_bearer_header_trace:#{idx}")
+                if "/v1/chat/completions" in url and "session_id" not in payload_keys:
+                    reasons.append(
+                        f"nogateway:harness_session_id_missing:#{idx}")
+            elif service == "lightmem":
+                lightmem_n += 1
+                port = _url_port(url)
+                if port != LIGHTMEM_NATIVE_PORT:
+                    reasons.append(
+                        f"nogateway:lightmem_port_not_{LIGHTMEM_NATIVE_PORT}:"
+                        f"{port or 'missing'}")
+                missing = LIGHTMEM_NATIVE_PAYLOAD_KEYS - payload_keys
+                if missing:
+                    reasons.append(
+                        "nogateway:lightmem_legacy_schema:"
+                        + ",".join(sorted(missing)))
+                legacy = LIGHTMEM_FORBIDDEN_KEYS & payload_keys
+                if legacy:
+                    reasons.append(
+                        "nogateway:lightmem_translation_trace:"
+                        + ",".join(sorted(legacy)))
+                if response_keys and "memory_id" not in response_keys:
+                    reasons.append(
+                        f"nogateway:lightmem_response_memory_id_missing:#{idx}")
+            else:
+                reasons.append(f"nogateway:unknown_service:#{idx}:{service}")
         # 任何请求条目里显式带翻译/网关标记都算翻译痕迹
         for key in TRANSLATION_TRACE_KEYS:
             if entry.get(key):
                 reasons.append(f"nogateway:translation_trace:{key}:#{idx}")
 
-    if harness_n == 0:
+    # T-1040：harness 请求缺失时，若 harness 探针 degraded 且有合法 llm_gateway
+    # 兜底请求，则放行（网关兜底夜跑没有 lightharness 直连请求）。
+    if harness_n == 0 and not (harness_fallback_ok and llm_gateway_legal > 0):
         reasons.append("nogateway:no_harness_request_evidence")
     if lightmem_n == 0:
         reasons.append("nogateway:no_lightmem_request_evidence")
@@ -271,6 +326,8 @@ def _check_request_trace(root: Path) -> dict:
         "entries": len(entries),
         "harness_requests": harness_n,
         "lightmem_requests": lightmem_n,
+        "llm_gateway_requests": llm_gateway_n,
+        "llm_gateway_legal": llm_gateway_legal,
         "reasons": reasons,
     }
 
@@ -305,6 +362,35 @@ def _check_preflight_targets(root: Path) -> dict:
         if name == "lightharness" and port in (None, 0):
             reasons.append("nogateway:harness_probe_port_missing")
     return {"info": info, "reasons": reasons}
+
+
+def _read_llm_gateway_fallback(root: Path) -> dict:
+    """T-1040：从 preflight.json 读兜底态——harness 是否 degraded 走 llm_gateway、
+    llm_gateway 探针是否可达、模型名（只用于报告，密钥值绝不入报告）。
+
+    返回 ``{harness_degraded, llm_model, llm_url, llm_reachable, probe_present}``。
+    """
+    out = {"harness_degraded": False, "llm_model": "", "llm_url": "",
+           "llm_reachable": False, "probe_present": False}
+    preflight = _load_json(root / "preflight.json")
+    probes = (preflight or {}).get("probes") if isinstance(preflight, dict) \
+        else []
+    if not isinstance(probes, list):
+        return out
+    for probe in probes:
+        if not isinstance(probe, dict):
+            continue
+        name = str(probe.get("name") or "")
+        if name == "lightharness":
+            out["harness_degraded"] = bool(
+                probe.get("degraded") and
+                str(probe.get("fallback") or "") == LLM_GATEWAY_SERVICE)
+        elif name == LLM_GATEWAY_SERVICE:
+            out["probe_present"] = True
+            out["llm_reachable"] = bool(probe.get("ok"))
+            out["llm_model"] = str(probe.get("model") or "")
+            out["llm_url"] = str(probe.get("target") or "")
+    return out
 
 
 def _check_gateway_used(root: Path) -> dict:
@@ -372,7 +458,13 @@ def verify_nogateway(night_dir: str | Path, *,
     preflight_check = _check_preflight_targets(root)
     ng_reasons.extend(preflight_check["reasons"])
 
-    trace_check = _check_request_trace(root)
+    # T-1040：读兜底态；llm_url 优先用 preflight 探针里的 target（等效 BEACON_LLM_URL）。
+    fb = _read_llm_gateway_fallback(root)
+    llm_url = fb["llm_url"] or str(os.environ.get(LLM_GATEWAY_URL_ENV) or "").strip()
+    harness_fallback_ok = bool(fb["harness_degraded"])
+
+    trace_check = _check_request_trace(
+        root, llm_url=llm_url, harness_fallback_ok=harness_fallback_ok)
     ng_reasons.extend(trace_check["reasons"])
 
     gateway_used = _check_gateway_used(root)
@@ -419,6 +511,21 @@ def verify_nogateway(night_dir: str | Path, *,
                 "entries": trace_check["entries"],
                 "harness_requests": trace_check["harness_requests"],
                 "lightmem_requests": trace_check["lightmem_requests"],
+                "llm_gateway_requests": trace_check["llm_gateway_requests"],
+                "llm_gateway_legal": trace_check["llm_gateway_legal"],
+            },
+            # T-1040：网关兜底段——model / 可达 / 请求条数（密钥值绝不入报告）
+            "fallback": {
+                "llm_gateway": {
+                    "model": fb["llm_model"],
+                    "reachable": fb["llm_reachable"],
+                    "requests": trace_check["llm_gateway_requests"],
+                    "legal_requests": trace_check["llm_gateway_legal"],
+                    "harness_degraded": fb["harness_degraded"],
+                    "active": bool(
+                        fb["harness_degraded"] and
+                        trace_check["llm_gateway_legal"] > 0),
+                },
             },
             "checks": {
                 "preflight_targets_ok": not preflight_check["reasons"],
@@ -455,6 +562,14 @@ def format_result(result: dict) -> str:
             f"失败 {daily.get('failed')} 张")
     zh = result.get("zero_human") or {}
     lines.append(f"  零人工：{'是' if zh.get('ok') else '否'}")
+    # T-1040：llm_gateway 兜底段（model / 可达 / 请求条数）
+    lg = ((ng.get("fallback") or {}).get("llm_gateway") or {})
+    if lg.get("requests") or lg.get("harness_degraded"):
+        lines.append(
+            f"  网关兜底：model={lg.get('model', '') or '?'}，"
+            f"可达={'是' if lg.get('reachable') else '否'}，"
+            f"请求={lg.get('requests', 0)} 条（合法 {lg.get('legal_requests', 0)}），"
+            f"harness 降级={'是' if lg.get('harness_degraded') else '否'}")
     reason_list = result.get("reasons") or []
     if reason_list:
         lines.append("  未通过原因：")
