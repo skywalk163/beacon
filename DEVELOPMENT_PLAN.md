@@ -65,6 +65,27 @@
 > 任务 result=1、无 night 归档目录/verify 证据。**V8（T-1047）**：RunNow 改调 run_night.sh 完整链路
 > （归档+双 verify），重新真触发收口，拿到「任务 result=0 + verify_nogateway ok=true + 8326 trace」的最终证据。
 
+## ✅ 项目状态：无人值守闭环已达成（2026-12-18）
+
+**V8 收官实证**：T-1047 land 后，Windows 值机真触发 `BeaconNightly`（11:48:48）：
+- 任务 `LastTaskResult=0`（此前 1 的错配已消除）；
+- 产物 `G:\dswork\duan-light-merge\.beacon-data\reports\night-2026-12-18\` 齐全：
+  preflight.json / credentials.json / run_night.json / service_requests.jsonl /
+  hive_cards.json / hive_results/T-1013..1017.json / lightmem_records.json /
+  daily.md / verify.json / verify_nogateway.json；
+- `verify_nogateway.json`：`ok=true, reasons=[]`，`gateway_used=[]`，
+  `fallback.llm_gateway={model: buddy/hy4flash-free, reachable: true, requests: 1, legal_requests: 1, harness_degraded: true}`；
+  trace 6 条（1 llm_gateway + 5 lightmem 原生 18443），无兼容网关痕迹；
+- `verify.json`：`ok=true, claimed=5, done=5, failed=0`，5 卡 strong-pass；
+- 晨报「昨夜灯台值守：领 5 卡、完 5 张、失败 0 张」+ 5 条真 lightmem memory_id。
+
+**方案核心命题兑现**：零 harness token、纯配置网关兜底、定时器自动触发、全程无人工干预——
+「你不在的时候公司是否还在运转」首次有真机闭环证据。全部代码在 beacon main（`acbfbc6`）。
+
+**剩余可选优化（非阻塞）**：三夜连跑稳定性（T-1021 的 verify_streak 真 3 夜）、
+真实外部 webhook 日报通道（当前文件通道权威）、hiveteam 看板直连日报。
+方案 P0~P3 硬指标均已达，进入维护期。
+
 ## 二、实施阶段（会话数口径）
 
 | 阶段 | 会话数 | 内容 | 验收 |
