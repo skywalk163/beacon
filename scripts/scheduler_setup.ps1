@@ -98,6 +98,26 @@ function Get-BeaconLlmKeyState {
     return '密钥文件缺失'
 }
 
+function Test-BeaconGatewayFallback {
+    # T-1039：网关兜底可用性判定——有 llm_model 即视为兜底可用
+    # （T-1038 已把 yaml 的 llm_model 映射进 env，Resolve 可见）。
+    # 只看模型名是否解析到，不读取也不回显密钥内容。
+    return [bool](Resolve-BeaconLlmModel)
+}
+
+function Get-BeaconCredentialRequireArgs {
+    # T-1039：按值守模式裁剪 credential.require 的必需凭据。
+    # - 网关兜底可用（有 llm_model）：只要求 lightmem_token（收口强步骤必须）；
+    #   harness_token 非必需——零 harness token 是网关兜底的合法形态，不拦。
+    # - 直连模式（无 llm_model）：要求 lightmem_token + harness_token（默认）。
+    # fail-closed：既无 llm_model（兜底）又无 harness_token 时仍走双凭据 require，
+    # 缺 harness_token 会被拦下并告警，不会裸跑。
+    if (Test-BeaconGatewayFallback) {
+        return @('--require', '--names', 'lightmem_token')
+    }
+    return @('--require')
+}
+
 switch ($Action) {
     'RunNow' {
         Set-Location -LiteralPath $RepoRoot
@@ -134,13 +154,19 @@ switch ($Action) {
         $llmKeyState = Get-BeaconLlmKeyState
         Add-Content -LiteralPath $LogPath -Encoding UTF8 `
             -Value ("[{0}] LLM 网关兜底：model={1}，key={2}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $llmModelShown, $llmKeyState)
-        # T-1018：值守级凭据自检。计划任务拉起的是全新进程，这里不依赖任何
-        # 手工 export；缺凭据就立刻失败并发 critical 告警，别带着空 token 跑一夜。
+        # T-1018/T-1039：值守级凭据自检。计划任务拉起的是全新进程，这里不依赖
+        # 任何手工 export；缺凭据就立刻失败并发 critical 告警，别带着空 token 跑一夜。
+        # T-1039：按兜底模式裁剪凭据要求——网关兜底（有 llm_model）只要求
+        # lightmem_token，零 harness_token 放行；直连/无兜底仍要求双凭据（fail-closed）。
+        $credRequireArgs = Get-BeaconCredentialRequireArgs
+        $credRequireMode = if (Test-BeaconGatewayFallback) { '网关兜底（仅 lightmem_token）' } else { '直连（lightmem_token + harness_token）' }
+        Add-Content -LiteralPath $LogPath -Encoding UTF8 `
+            -Value ("[{0}] credential.require 模式：{1}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $credRequireMode)
         & $PythonPath -m beacon.credential --status --json *>> $LogPath
-        & $PythonPath -m beacon.credential --require *>> $LogPath
+        & $PythonPath -m beacon.credential @credRequireArgs *>> $LogPath
         if ($LASTEXITCODE -ne 0) {
             Add-Content -LiteralPath $LogPath -Encoding UTF8 `
-                -Value ("[{0}] credential.require 失败（exit {1}）" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $LASTEXITCODE)
+                -Value ("[{0}] credential.require 失败（exit {1}，模式={2}）" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $LASTEXITCODE, $credRequireMode)
             & $PythonPath -m beacon.alert --level critical `
                 --title 'beacon 值守凭据缺失，夜跑拒绝启动' `
                 --message 'credential.require 失败：先跑 scripts/install_credentials.ps1 -Action Status 查看脱敏来源' `
