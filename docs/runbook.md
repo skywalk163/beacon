@@ -261,6 +261,64 @@ Get-Content "reports\night-$d\credentials.json"   # 脱敏：来源应是 creden
 「空会话 env → 持久化凭据 → preflight 5/5 → 夜跑达标 → 产物布局 → 预检失败真发告警」。
 真触发证据必须来自 Windows 任务计划程序，禁止用 mock 冒充。
 
+
+## 6.4 LLM 网关兜底值守配置（T-1027）
+
+> 配套：preflight 兜底判定见 T-1026（`beacon/preflight.py`）。目标：不设
+> `BEACON_HARNESS_TOKEN`、lightharness 端口随机不可达时，值守仍能靠 LLM 网关跑通。
+
+### 6.4.1 值守配置（`config/beacon.yaml` 片段，无密钥值）
+
+```yaml
+# LLM 网关兜底（密钥只写路径，绝不写值）
+llm_url: http://127.0.0.1:8326/v1
+llm_model: buddy/hy4flash-free
+llm_key_file: ~/.dsh/openai-gateway/api-key
+```
+
+- 优先级：进程环境变量 `BEACON_LLM_URL / BEACON_LLM_MODEL / BEACON_LLM_KEY_FILE`
+  > 配置文件 `llm_url / llm_model / llm_key_file` > llm_client 内置默认值。
+- `BEACON_LLM_MODEL` 必须显式有值（env 或 yaml `llm_model`）才会启用兜底；
+  未配置时不回退 `BEACON_HARNESS_MODEL`（llm_client 的 opt-in 语义不变）。
+
+### 6.4.2 计划任务注入（Windows 值机）
+
+`scripts/scheduler_setup.ps1` 在 Register/RunNow 时确保模型名进入进程环境：
+
+```powershell
+# 注册：模型名（非密钥）写入任务启动参数 -LlmModel；密钥只传文件路径，不进任务 XML
+powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Register
+# 未设环境变量时从 config/beacon.yaml 的 llm_model 解析；env 优先
+$env:BEACON_LLM_MODEL = 'buddy/hy4flash-free'
+powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Register
+# 查看状态与当前生效模型（脱敏：只显示模型名/来源/密钥是否可读）
+powershell -ExecutionPolicy Bypass -File scripts\scheduler_setup.ps1 -Action Status
+```
+
+`-Action Status` 的 LLM 输出格式（值机回填时贴真输出）：
+
+```
+LLM 网关兜底：模型=buddy/hy4flash-free（来源=配置 yaml llm_model），key=密钥文件可读
+```
+
+执行顺序（Register/RunNow 一致）：进程 env `BEACON_LLM_MODEL` → `-LlmModel` 参数
+→ `config/beacon.yaml` 的 `llm_model`（yaml 缺失则不启用兜底）。
+RunNow 启动 `beacon run-night` 前会把解析到的 `llm_url / llm_model / llm_key_file`
+映射进当前进程的 `BEACON_LLM_URL / BEACON_LLM_MODEL / BEACON_LLM_KEY_FILE`；
+密钥文件只检查是否可读，不读取内容、不落日志、不写任务 XML。
+
+> 说明：卡面「要做什么 3」要求 `beacon/config.py` 的 `load_config` 映射
+> `llm_url/llm_model/llm_key_file`，但该文件不在本卡 `paths` 白名单内（路径闸门
+> 会拒绝越界提交），本卡未改动；定时器值守路径由 scheduler_setup.ps1 注入补位。
+> `beacon/config.py` 的 yaml→env 映射需另开卡补齐。
+
+### 6.4.3 验证记录
+
+| 日期 | 环境 | 检查项 | 结果 | 证据/备注 |
+|---|---|---|---|---|
+| 2026-12-18 | 开发机（macOS）+ 合成 fixture | `tests/test_scheduler_env.py`（yaml 示例、模型解析 env>yaml、非密钥脱敏、PS 脚本静态契约） | 待跑 | T-1027 verify 命令 |
+| 2026-12-18 | Windows 值机 | `.beacon-data/beacon.yaml` LLM 片段 + `scheduler_setup.ps1 -Action Status` 真输出 | 待值机执行 | 本机为 macOS，无 Windows 任务计划程序/pwsh，不伪造输出 |
+
 ## 7. 连续值守稳定性与误拆率（T-1021）
 
 一夜成功可能是偶然。`scripts/verify_streak.py` 汇总最近 N 夜（默认 3）产物，

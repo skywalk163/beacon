@@ -40,6 +40,13 @@ harness_model: ""
 # 请求超时（秒），可经环境变量 BEACON_HARNESS_TIMEOUT 覆盖
 harness_timeout: 30
 
+# LLM 网关兜底（T-1026 / T-1027）
+# lightharness 不可达（随机端口/无 token）时，分解走直连 OpenAI 兼容网关。
+# 只写密钥文件路径，绝不写密钥值；BEACON_LLM_MODEL 必须显式设置才会启用兜底。
+llm_url: http://127.0.0.1:8326/v1
+llm_model: buddy/hy4flash-free
+llm_key_file: ~/.dsh/openai-gateway/api-key
+
 # 看门狗参数
 lease_minutes: 120
 max_retries: 3
@@ -57,6 +64,8 @@ circuit_alert_threshold: 10
 #   BEACON_GOALS_DIR / BEACON_DRAFTS_DIR / BEACON_RESULTS_DIR
 #   BEACON_LOG_FILE / BEACON_DAILY_REPORT / BEACON_LEDGER_PATH
 #   BEACON_HIVE_DIR / BEACON_HARNESS_URL / BEACON_HARNESS_MODEL
+#   BEACON_LLM_URL / BEACON_LLM_MODEL / BEACON_LLM_KEY_FILE / BEACON_LLM_TIMEOUT
+#   （以上 LLM_* 优先级高于本文件 llm_* 配置；BEACON_LLM_KEY 直接给密钥，仅供 CI/测试）
 #   BEACON_LIGHTMEM_URL / BEACON_HIVETEAM_URL / BEACON_GITEA_URL
 #   BEACON_AUTO_DECOMPOSE      1/0 控制自动分解（默认 1）
 # 服务凭据（由 scripts/setup_env.ps1 从 DSH 配置 / harness .env / 进程环境读取）：

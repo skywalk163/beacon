@@ -5,9 +5,10 @@
 
 .DESCRIPTION
   注册/卸载/查询/导出/立即运行 Beacon 夜间值守计划任务。
-  - Register   ：注册每日定时任务（默认 22:00），任务动作调用本脚本 -Action RunNow
+  - Register   ：注册每日定时任务（默认 22:00），任务动作调用本脚本 -Action RunNow；
+                 把生效的 LLM 模型名（非密钥）写入启动参数 -LlmModel（T-1027）
   - Unregister ：卸载任务
-  - Status     ：查询任务状态与上次/下次运行时间
+  - Status     ：查询任务状态、上次/下次运行时间与当前生效的 LLM 网关模型（脱敏）
   - Export     ：导出任务 XML（Task Scheduler 原生格式）
   - RunNow     ：加载环境凭据后执行 `python -m beacon.cli run-night`，失败发告警
 
@@ -33,6 +34,7 @@ param(
     [string]$LogPath = '',
     [string]$ExportPath = '',
     [string]$SetupEnvScript = '',
+    [string]$LlmModel = '',
     [switch]$DryRun
 )
 
@@ -58,6 +60,44 @@ function Get-BeaconTask {
     Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 }
 
+function Get-BeaconConfigValue {
+    # 极简读取 yaml 顶层标量（与 beacon/config.py 的 _parse_yaml 同口径）；
+    # 只用于 llm_url / llm_model / llm_key_file 这类非密钥配置。
+    param([string]$Key)
+    if (-not $ConfigPath -or -not (Test-Path -LiteralPath $ConfigPath)) { return '' }
+    $pattern = '^\s*' + [regex]::Escape($Key) + '\s*:\s*(.*)$'
+    foreach ($line in Get-Content -LiteralPath $ConfigPath -ErrorAction SilentlyContinue) {
+        if ($line -match $pattern) {
+            $value = $Matches[1].Trim()
+            if ($value -match '^"(.*)"') { return $Matches[1] }
+            if ($value -match "^'(.*)'") { return $Matches[1] }
+            return ($value -split '\s+#')[0].Trim()
+        }
+    }
+    return ''
+}
+
+function Resolve-BeaconLlmModel {
+    # T-1027：LLM 模型解析——进程 env 优先，其次 -LlmModel 参数，其次 config yaml。
+    if ($env:BEACON_LLM_MODEL) { return $env:BEACON_LLM_MODEL.Trim() }
+    if ($LlmModel) { return $LlmModel.Trim() }
+    return (Get-BeaconConfigValue 'llm_model')
+}
+
+function Get-BeaconLlmKeyState {
+    # 只报告密钥是否可读/已配置，绝不读取或回显密钥内容（脱敏）。
+    if ($env:BEACON_LLM_KEY) { return '环境变量已配置' }
+    $keyFile = $env:BEACON_LLM_KEY_FILE
+    if (-not $keyFile) { $keyFile = Get-BeaconConfigValue 'llm_key_file' }
+    if (-not $keyFile) { return '未配置' }
+    $expanded = $keyFile
+    if ($expanded -eq '~' -or $expanded.StartsWith('~/') -or $expanded.StartsWith('~\')) {
+        $expanded = Join-Path $HOME $expanded.Substring(2)
+    }
+    if (Test-Path -LiteralPath $expanded) { return '密钥文件可读' }
+    return '密钥文件缺失'
+}
+
 switch ($Action) {
     'RunNow' {
         Set-Location -LiteralPath $RepoRoot
@@ -76,6 +116,24 @@ switch ($Action) {
         $stamp = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
         Add-Content -LiteralPath $LogPath -Encoding UTF8 `
             -Value ("[{0}] beacon run-night 启动 (RepoRoot={1})" -f $stamp, $RepoRoot)
+        # T-1027：LLM 网关兜底配置落位。env 优先，缺失时从 config yaml 的
+        # llm_url / llm_model / llm_key_file 映射到 BEACON_LLM_*；只传路径与
+        # 模型名，不读取也不写进日志/任务 XML 的密钥内容。BEACON_LLM_MODEL
+        # 必须显式设置（llm_client 的 opt-in 语义），未配置则兜底不启用。
+        $resolvedModel = Resolve-BeaconLlmModel
+        if (-not $env:BEACON_LLM_MODEL -and $resolvedModel) { $env:BEACON_LLM_MODEL = $resolvedModel }
+        if (-not $env:BEACON_LLM_URL) {
+            $cfgLlmUrl = Get-BeaconConfigValue 'llm_url'
+            if ($cfgLlmUrl) { $env:BEACON_LLM_URL = $cfgLlmUrl }
+        }
+        if (-not $env:BEACON_LLM_KEY_FILE) {
+            $cfgKeyFile = Get-BeaconConfigValue 'llm_key_file'
+            if ($cfgKeyFile) { $env:BEACON_LLM_KEY_FILE = $cfgKeyFile }
+        }
+        $llmModelShown = if ($env:BEACON_LLM_MODEL) { $env:BEACON_LLM_MODEL } else { '未配置（兜底未启用）' }
+        $llmKeyState = Get-BeaconLlmKeyState
+        Add-Content -LiteralPath $LogPath -Encoding UTF8 `
+            -Value ("[{0}] LLM 网关兜底：model={1}，key={2}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $llmModelShown, $llmKeyState)
         # T-1018：值守级凭据自检。计划任务拉起的是全新进程，这里不依赖任何
         # 手工 export；缺凭据就立刻失败并发 critical 告警，别带着空 token 跑一夜。
         & $PythonPath -m beacon.credential --status --json *>> $LogPath
@@ -105,6 +163,12 @@ switch ($Action) {
         $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
         $argStr = ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Action RunNow -RepoRoot "{1}" -ConfigPath "{2}" -PythonPath "{3}" -LogPath "{4}"' -f $PSCommandPath, $RepoRoot, $ConfigPath, $PythonPath, $LogPath)
+        # T-1027：LLM 模型名（非密钥）随任务启动参数注入，保证定时器拉起的
+        # 新进程能拿到 BEACON_LLM_MODEL；密钥只传文件路径，不进任务 XML。
+        $resolvedModel = Resolve-BeaconLlmModel
+        if ($resolvedModel) {
+            $argStr += (' -LlmModel "{0}"' -f $resolvedModel)
+        }
         $actionObj = New-ScheduledTaskAction -Execute $psExe -Argument $argStr -WorkingDirectory $RepoRoot
         $trigger = New-ScheduledTaskTrigger -Daily -At $At
         $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 12)
@@ -118,6 +182,8 @@ switch ($Action) {
         $task = Get-BeaconTask
         $info = Get-ScheduledTaskInfo -TaskName $TaskName
         Write-Output ("已注册计划任务 {0}：每日 {1}，状态={2}，下次运行={3}" -f $TaskName, $At, $task.State, $info.NextRunTime)
+        $llmModelShown = if ($resolvedModel) { $resolvedModel } else { '未配置（兜底未启用）' }
+        Write-Output ("LLM 网关兜底：模型={0}，key={1}" -f $llmModelShown, (Get-BeaconLlmKeyState))
         if ($ExportPath) {
             Export-ScheduledTask -TaskName $TaskName | Out-File -LiteralPath $ExportPath -Encoding UTF8
             Write-Output ("已导出任务 XML：{0}" -f $ExportPath)
@@ -140,12 +206,18 @@ switch ($Action) {
     }
     'Status' {
         $task = Get-BeaconTask
+        $effectiveModel = Resolve-BeaconLlmModel
+        $modelSource = if ($env:BEACON_LLM_MODEL) { '进程环境 BEACON_LLM_MODEL' } elseif ($effectiveModel) { '配置 yaml llm_model' } else { '未配置' }
+        $modelShown = if ($effectiveModel) { $effectiveModel } else { '未配置（兜底未启用）' }
+        $llmStatusLine = ("LLM 网关兜底：模型={0}（来源={1}），key={2}" -f $modelShown, $modelSource, (Get-BeaconLlmKeyState))
         if (-not $task) {
             Write-Output ("计划任务 {0} 未注册" -f $TaskName)
+            Write-Output $llmStatusLine
             exit 1
         }
         $info = Get-ScheduledTaskInfo -TaskName $TaskName
         Write-Output ("计划任务 {0}：状态={1}，上次运行={2} (结果 {3})，下次运行={4}" -f $TaskName, $task.State, $info.LastRunTime, $info.LastTaskResult, $info.NextRunTime)
+        Write-Output $llmStatusLine
         exit 0
     }
     'Export' {
