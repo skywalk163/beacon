@@ -131,10 +131,17 @@ function ConvertTo-BeaconShPath {
 
 function Resolve-BeaconDataRoot {
     # T-1047：run_night.sh 需要明确的数据根（goals/drafts/state/reports/evidence）。
-    # 优先级：-DataRoot 参数 > 进程 env BEACON_DATA_ROOT > 配置 yaml goals_dir 的父目录
-    # > RepoRoot（默认同根部署）。
+    # 优先级：-DataRoot 参数 > 进程 env BEACON_DATA_ROOT >
+    #         配置文件所在目录（其下有 goals/，即值守数据根布局）>
+    #         配置 yaml goals_dir 的父目录 > RepoRoot（默认同根部署）。
     if ($DataRoot) { return (Resolve-Path -LiteralPath $DataRoot).Path }
     if ($env:BEACON_DATA_ROOT) { return $env:BEACON_DATA_ROOT }
+    if ($ConfigPath -and (Test-Path -LiteralPath $ConfigPath)) {
+        $cfgDir = Split-Path -Parent $ConfigPath
+        if ($cfgDir -and (Test-Path -LiteralPath (Join-Path $cfgDir 'goals'))) {
+            return $cfgDir
+        }
+    }
     $goalsDir = Get-BeaconConfigValue 'goals_dir'
     if ($goalsDir -and [System.IO.Path]::IsPathRooted($goalsDir)) {
         return (Split-Path -Parent $goalsDir)
@@ -168,6 +175,27 @@ function Resolve-BeaconShell {
 switch ($Action) {
     'RunNow' {
         Set-Location -LiteralPath $RepoRoot
+        # T-1047：外部命令（python/sh）往 stderr 写日志时，PS 5.1 在
+        # ErrorActionPreference=Stop 下会把原生命令 stderr 当终止错误，
+        # 导致脚本在 run-night 之后直接崩掉（历史 LastTaskResult=1）。
+        # RunNow 内部全部改用 Continue，退出码一律由 $LASTEXITCODE 显式判定。
+        $ErrorActionPreference = 'Continue'
+        # 计划任务新进程默认控制台编码是 GBK：hive 状态 JSON 含 Unicode 减号等
+        # 字符时子进程 print 会 UnicodeEncodeError（preflight hive 探针假红）。
+        # 强制子进程 UTF-8，不依赖交互会话的 PYTHONUTF8（T-1047 真触发发现）。
+        $env:PYTHONUTF8 = '1'
+        $env:PYTHONIOENCODING = 'utf-8'
+        # T-1047：closer 写 lightmem 记录要求 tenant/user 非空（不静默用空值）；
+        # 计划任务新进程没有交互会话里的环境变量。未显式配置时按部署约定
+        # 回落：tenant=仓库目录名（beacon）、user=当前 Windows 账号。
+        if (-not $env:BEACON_LIGHTMEM_TENANT) {
+            $tenantDefault = Split-Path -Leaf $RepoRoot
+            if ($tenantDefault) { $env:BEACON_LIGHTMEM_TENANT = $tenantDefault }
+        }
+        if (-not $env:BEACON_LIGHTMEM_USER) {
+            $userDefault = if ($env:USERNAME) { $env:USERNAME } elseif ($env:USER) { $env:USER } else { 'operator' }
+            $env:BEACON_LIGHTMEM_USER = $userDefault
+        }
         if ($ConfigPath) { $env:BEACON_CONFIG = $ConfigPath }
         if (Test-Path -LiteralPath $SetupEnvScript) {
             # 文件级兜底（旧装机方式）：从 DSH 配置 / harness .env 读取

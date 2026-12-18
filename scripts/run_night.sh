@@ -46,6 +46,21 @@ VERIFY=${BEACON_VERIFY:-1}
 
 PYTHONPATH="$CODE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONPATH
+# T-1047：Windows 计划任务/非交互进程默认 cp936 控制台编码，hive 状态 JSON
+# 含 Unicode 符号时会 UnicodeEncodeError 导致 preflight 假红；统一 UTF-8。
+PYTHONUTF8=${PYTHONUTF8:-1}
+PYTHONIOENCODING=${PYTHONIOENCODING:-utf-8}
+export PYTHONUTF8 PYTHONIOENCODING
+# T-1047：closer 写 lightmem 记录要求 tenant/user 非空（不静默用空值）。
+# 非交互/计划任务进程可能没有这两个变量，按部署约定回落但不写进日志。
+if [ -z "${BEACON_LIGHTMEM_TENANT:-}" ]; then
+  BEACON_LIGHTMEM_TENANT=$(basename "$CODE_ROOT")
+  export BEACON_LIGHTMEM_TENANT
+fi
+if [ -z "${BEACON_LIGHTMEM_USER:-}" ]; then
+  BEACON_LIGHTMEM_USER="${USER:-${USERNAME:-$(id -un 2>/dev/null || echo operator)}}"
+  export BEACON_LIGHTMEM_USER
+fi
 if [ -n "${BEACON_CONFIG:-}" ]; then
   export BEACON_CONFIG
 fi

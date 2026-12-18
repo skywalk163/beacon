@@ -279,6 +279,63 @@ Get-Content "reports\night-$d\credentials.json"   # 脱敏：来源应是 creden
 「空会话 env → 持久化凭据 → preflight 5/5 → 夜跑达标 → 产物布局 → 预检失败真发告警」。
 真触发证据必须来自 Windows 任务计划程序，禁止用 mock 冒充。
 
+### 6.3.4 T-1047 最终真触发记录（2026-12-18 11:48:48，win10）
+
+**触发**：`Start-ScheduledTask -TaskName BeaconNightly`
+（`LastRunTime 2026-12-18 11:48:48`，`LastTaskResult=0`）。
+
+**产物目录**：`G:\dswork\duan-light-merge\.beacon-data\reports\night-2026-12-18\`
+（`preflight.json`、`credentials.json`、`run_night.json`、`run_night.log`、
+`service_requests.jsonl`、`hive_cards.json`、`hive_results/T-1013..1017.json`、
+`lightmem_records.json`、`daily.md`、`beacon.log`、`orchestrator_state.json`、
+`verify.json`、`verify_nogateway.json`）。
+
+**verify 关键字段**：
+- `verify.json`：`ok=true`，`claimed=5`、`done=5`、`failed=0`，5 张卡均 `verify_strength=strong-pass`，
+  `checks` 全 true（preflight/claimed/done/results/memories/daily/zero_human）。
+- `verify_nogateway.json`：`ok=true`，`checks` 全 true，`reasons=[]`；
+  `nogateway.fallback.llm_gateway = {model: "buddy/hy4flash-free", reachable: true,
+  requests: 1, legal_requests: 1, harness_degraded: true, active: true}`；
+  `request_trace = {entries: 6, harness_requests: 0, lightmem_requests: 5,
+  llm_gateway_requests: 1, llm_gateway_legal: 1}`；
+  `gateway_used=[]`，无非 18443/8326 兼容网关痕迹。
+
+**8326 trace**：`service_requests.jsonl` 第 1 条
+`{"service":"llm_gateway","url":"http://127.0.0.1:8326/v1/chat/completions",...}`
+（harness 不可达走直连模型网关兜底；其余 5 条为 `192.168.0.88:18443/memories` 原生 lightmem）。
+
+**晨报原文**（`night-2026-12-18\daily.md`）：
+```
+# 晨间日报 · 灯台值守
+
+昨夜灯台值守：领 5 卡、完 5 张、失败 0 张
+
+## 结论摘要
+- T-1013 已收口（memory 001a287455697825fa656cf30f6da）
+- T-1014 已收口（memory 001a287456702f2f11be8de87e491）
+- T-1015 已收口（memory 001a2874576b2faa9b63e4bb72b8f）
+- T-1016 已收口（memory 001a28745838d9666f386fb3cb0bf）
+- T-1017 已收口（memory 001a287459145d955144e8bb49f31）
+```
+
+**与 scheduler.log 一致性**：`reports/scheduler.log` 记录 `run_night.sh 完整链路 ... data=...\.beacon-data`
+→ `beacon run-night 退出 code=0`，与 Windows 计划任务 `LastTaskResult=0` 一致。
+
+**真触发暴露并修复的链路缺口**（均随 T-1047 提交）：
+1. `scheduler_setup.ps1` RunNow 改走 `sh scripts/run_night.sh`，按配置 `goals_dir`/配置目录推导
+   `BEACON_DATA_ROOT`，注入 `BEACON_CODE_ROOT/CONFIG/PYTHON/RUN_DATE/VERIFY`；
+   `ErrorActionPreference=Continue` 避免 PS5.1 把原生命令 stderr 当终止错误。
+2. 计划任务新进程默认 GBK 导致 `hive status` JSON 中 Unicode 符号 `print` 抛
+   `UnicodeEncodeError`（preflight hive 假红）：RunNow 与 run_night.sh 统一注入
+   `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`。
+3. 非交互进程缺 `BEACON_LIGHTMEM_TENANT/USER` 导致 closer 连续失败 3 次熔断：
+   未显式配置时回落 `tenant=仓库目录名(beacon)`、`user=当前 Windows 账号`。
+4. `scripts/verify_nogateway.py` 从 preflight 探针 `target`（带 `/models`）取 `llm_url` 做 base 比较，
+   导致真实 8326 trace 永远判 `llm_gateway_url_illegal`：在 `_read_llm_gateway_fallback`
+   去掉探针追加的 `/models` 后再比较（回归用例在 `tests/test_scheduler_full_chain.py`）。
+5. `run_night.sh` 退出码语义：`0=夜跑+验收通过`、`20=夜跑成功但验收未通过`、
+   `21=夜跑成功但验收不可得（缺证据未执行）`、其余为夜跑失败原码；RunNow 针对 20/21 发明确告警。
+
 
 ## 6.4 LLM 网关兜底值守配置（T-1027）
 

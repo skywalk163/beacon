@@ -389,7 +389,13 @@ def _read_llm_gateway_fallback(root: Path) -> dict:
             out["probe_present"] = True
             out["llm_reachable"] = bool(probe.get("ok"))
             out["llm_model"] = str(probe.get("model") or "")
-            out["llm_url"] = str(probe.get("target") or "")
+            target = str(probe.get("target") or "").rstrip("/")
+            # T-1047 真触发发现：preflight 探针 target 是 {llm_url}/models，
+            # 而 trace 请求是 {llm_url}/chat/completions；合法判定比较 base，
+            # 这里必须去掉探针追加的 /models，否则永远 llm_gateway_url_illegal。
+            if target.endswith("/models"):
+                target = target[:-len("/models")]
+            out["llm_url"] = target
     return out
 
 

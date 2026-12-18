@@ -70,6 +70,38 @@ def test_scheduler_helpers_exist():
     assert "function ConvertTo-BeaconShPath" in text
     assert "[string]$DataRoot" in text
     assert "[string]$ShPath" in text
+    # 真触发发现的环境缺项：UTF-8 子进程 + lightmem tenant/user 非交互兜底
+    assert "BEACON_LIGHTMEM_TENANT" in text
+    assert "BEACON_LIGHTMEM_USER" in text
+    assert "PYTHONUTF8" in text
+    sh_text = RUN_NIGHT_SH.read_text(encoding="utf-8")
+    assert "BEACON_LIGHTMEM_TENANT" in sh_text
+    assert "BEACON_LIGHTMEM_USER" in sh_text
+    assert "PYTHONUTF8" in sh_text
+
+
+def test_llm_gateway_preflight_models_target_normalized(tmp_path):
+    """T-1047 真触发回归：preflight 探针 target 带 /models，合法判定用 base。"""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "verify_nogateway_t1047", ROOT / "scripts" / "verify_nogateway.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    preflight = {
+        "probes": [
+            {"name": "lightharness", "ok": True, "degraded": True,
+             "fallback": "llm_gateway"},
+            {"name": "llm_gateway", "ok": True, "model": "m",
+             "target": "http://127.0.0.1:8326/v1/models"},
+        ]
+    }
+    (tmp_path / "preflight.json").write_text(
+        json.dumps(preflight), encoding="utf-8")
+    fb = mod._read_llm_gateway_fallback(tmp_path)
+    assert fb["harness_degraded"] is True
+    assert fb["llm_url"] == "http://127.0.0.1:8326/v1"
+    assert mod._is_legal_llm_gateway_url(
+        "http://127.0.0.1:8326/v1/chat/completions", fb["llm_url"]) is True
 
 
 # ---------------------------------------------------------------------------
