@@ -52,6 +52,12 @@
 > 值机已装 lightmem 凭据（Credential Manager），并把发现写入 runbook 6.3.1/6.3.2。
 > V6：X-1 让 preflight 认网关兜底（lightharness 降级为非硬门禁）、X-2 配置落值守+定时器、
 > X-3 零 harness token 真触发复验。解完这个结，无人值守才真正成立。
+>
+> **V7 补缺（T-1038~T-1041）**：V6 的 X-3（doubao-mac，macOS）只交了合成测试，真触发没做，
+> 且 summary 明确列出真触发前必须修的 3 个缺口：A) scheduler RunNow 的 credential.require 仍要求
+> harness_token，零 token 会被拦；B) llm_client 网关请求未写 reqtrace、verify_nogateway 不认合法
+> 8326 网关兜底；C) config.py 的 llm_*→env 映射缺失（X-2 越界未改）。Y-1/2/3 逐个补齐，
+> Y-4 再做 Windows 值机真触发（零 harness token + 网关兜底）。T-1029 是 lightharness 原生编译卡，与 beacon 无关。
 
 ## 二、实施阶段（会话数口径）
 
