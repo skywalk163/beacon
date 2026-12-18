@@ -258,11 +258,13 @@ def test_verify_disabled_exits_zero_without_evidence(tmp_path):
 # ---------------------------------------------------------------------------
 
 FAKE_CMD = """@echo off
+chcp 65001 >nul
 echo %*>>"%FAKE_LOG%"
 exit /b %FAKE_RC%
 """
 
 FAKE_SH_CMD = """@echo off
+chcp 65001 >nul
 echo ARGS=%* >>"%FAKE_SH_LOG%"
 echo CODE_ROOT=%BEACON_CODE_ROOT% >>"%FAKE_SH_LOG%"
 echo DATA_ROOT=%BEACON_DATA_ROOT% >>"%FAKE_SH_LOG%"
