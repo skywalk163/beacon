@@ -9,6 +9,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from beacon import circuit_breaker as cb_mod  # noqa: E402
+from beacon import auto_decompose as auto_dec_mod  # noqa: E402
 from beacon import cli  # noqa: E402
 from beacon import goals as goals_mod  # noqa: E402
 from beacon import orchestrator as orch  # noqa: E402
@@ -247,28 +248,55 @@ def test_run_once_full_pipeline_and_provider_order(tmp_path, monkeypatch):
     assert len(result["decompose"]["decomposed"]) == 1
     assert result["decompose"]["decomposed"][0]["count"] == 2
 
-    # 2) 审批：两张低风险草稿被自动批准
-    assert len(result["approve"]["auto_published"]) == 2
+    # 2) 审批：T-1052 质量门禁接入后按「测试文件必须新建」判定——
+    #    第 1 张（docs/a.md）低风险直发；第 2 张 paths 命中仓里已存在的
+    #    tests/test_config.py（existing_test_path_collision）被判误拆，
+    #    自愈回退人审。这是门禁生效的正确语义，不是放宽断言。
+    assert (Path(orch.__file__).resolve().parent.parent
+            / "tests" / "test_config.py").exists(), \
+        "用例前提：本仓 tests/test_config.py 已存在，第 2 张才会判测试文件碰撞"
+    approve = result["approve"]
+    assert [i["draft_id"] for i in approve["auto_published"]] == ["D-0001"]
+    assert [i["draft_id"] for i in approve["healed"]] == ["D-0002"]
+    assert approve["healed"][0]["reasons"] == ["existing_test_path_collision"]
+    assert approve["healed"][0]["previous_approval"] == "auto_publish"
+    assert approve["applied"] is True
+    assert approve["misdecompose_stats"] == {
+        "healed": 1, "attempted": 2, "rate": 0.5,
+        "target": auto_dec_mod.TARGET_MISDECOMPOSE_RATE,
+        "formula": "healed / (auto_published + escalated + healed)"}
+    # 质量统计落盘：state/quality_stats.json（verify_streak / 审计同口径）
+    qs_path = Path(approve["quality_state"])
+    assert qs_path == root / "state" / "quality_stats.json"
+    qs = json.loads(qs_path.read_text(encoding="utf-8"))
+    assert qs["auto_published"] == ["D-0001"]
+    assert [i["draft_id"] for i in qs["healed"]] == ["D-0002"]
+    assert qs["healed"][0]["reasons"] == ["existing_test_path_collision"]
+    assert qs["misdecompose_rate"] == 0.5
+    assert qs["attempted"] == 2
 
-    # 3) 派活：发布两张卡并 assign 给 teleagent-win
+    # 3) 派活：只有直发的 D-0001 落成卡并 assign；被自愈的 D-0002 留在人审队列
     published = result["dispatch"]["published"]
-    assert [p["id"] for p in published] == ["T-9501", "T-9502"]
+    assert [p["id"] for p in published] == ["T-9501"]
+    assert [p["draft_id"] for p in published] == ["D-0001"]
     assert all(p["status"] == "published" for p in published)
     assert all(p["agent"] == "teleagent-win" for p in published)
+    assert result["dispatch"]["pending_approval"] == 1
+    assert result["report"]["pending_approval"] == 1
     # 列表字段已归一成真 list（不是把 "[docs/a.md]" 按字符拆开）
     new_cmds = [c["cmd"] for c in hive.calls if "new" in c["cmd"]]
-    assert len(new_cmds) == 2
+    assert len(new_cmds) == 1
     path_values = []
     for cmd in new_cmds:
         for i, token in enumerate(cmd):
             if token == "--paths" and i + 1 < len(cmd):
                 path_values.append(cmd[i + 1])
-    assert path_values == ["docs/a.md", "tests/test_config.py"]
+    assert path_values == ["docs/a.md"]
     assert "[docs/a.md]" not in new_cmds[0]
 
-    # 4) 看门狗：读 status，无异常动作
+    # 4) 看门狗：读 status，无异常动作（在途只有 T-9501 一张）
     assert result["watchdog"]["actions"] == []
-    assert result["watchdog"]["summary"]["total"] == 2
+    assert result["watchdog"]["summary"]["total"] == 1
 
     # 5) 收口：close + lightmem 沉淀 + 目标状态 done
     closed = result["closed"]
@@ -300,10 +328,10 @@ def test_run_once_full_pipeline_and_provider_order(tmp_path, monkeypatch):
     first_poster = events.index("poster:memory")
     assert first_harness < first_new < first_list < first_close < first_poster
 
-    # 8) 状态文件记录已发布/已收口（防重复）
+    # 8) 状态文件记录已发布/已收口（防重复）：只登记直发成功的 D-0001
     state = json.loads((root / "state" / "orchestrator.json")
                        .read_text(encoding="utf-8"))
-    assert set(state["published"]) == {"D-0001", "D-0002"}
+    assert set(state["published"]) == {"D-0001"}
     assert state["closed"] == ["T-9501", "T-9502"]
 
 
@@ -322,17 +350,21 @@ def test_run_once_rerun_is_idempotent(tmp_path, monkeypatch):
     first = orch.run_once({"hive_dir": str(root / "hive")}, root=root,
                           harness=harness, hive_runner=hive, poster=poster,
                           context_provider=lambda goal: {})
-    assert len(first["published"]) == 2
+    # 质量门禁：D-0001 直发、D-0002 判测试文件碰撞自愈（见全链路用例）
+    assert len(first["published"]) == 1
+    assert [i["draft_id"] for i in first["approve"]["healed"]] == ["D-0002"]
     second = orch.run_once({"hive_dir": str(root / "hive")}, root=root,
                            harness=harness, hive_runner=hive, poster=poster,
                            context_provider=lambda goal: {})
-    # 第二次：不重复分解、不重复发卡、不重复收口
+    # 第二次：不重复分解、不重复发卡、不重复收口，也不重复自愈告警
     assert second["errors"] == []
     assert second["decompose"]["decomposed"] == []
     assert second["dispatch"]["published"] == []
     assert second["closed"] == []
+    assert second["approve"]["auto_published"] == []
+    assert second["approve"]["healed"] == []
     new_calls = [c for c in hive.calls if "new" in c["cmd"]]
-    assert len(new_calls) == 2
+    assert len(new_calls) == 1
     close_calls = [c for c in hive.calls if "close" in c["cmd"]]
     assert len(close_calls) == 2
     assert len(poster.calls) == 2
@@ -528,13 +560,13 @@ def test_run_night_loops_until_goal_done(tmp_path, monkeypatch):
     assert result["iterations"] == 2
     assert result["stop_reason"] == "goals_done"
     assert sleeps == [0.25]
-    # 第一次发布 2 张，第二次收口 2 张；不重复发卡
-    assert len(result["published"]) == 2
-    assert len(result["closed"]) == 2
-    assert result["stats"] == {"claimed": 2, "done": 2, "failed": 0}
+    # 第一次发布 1 张（第 2 张被质量门禁自愈回人审），第二次收口 1 张；不重复发卡
+    assert len(result["published"]) == 1
+    assert len(result["closed"]) == 1
+    assert result["stats"] == {"claimed": 1, "done": 1, "failed": 0}
     assert result["min_cards"] == 5
     assert result["min_cards_met"] is False
-    assert len([c for c in hive.calls if "new" in c["cmd"]]) == 2
+    assert len([c for c in hive.calls if "new" in c["cmd"]]) == 1
     goal = goals_mod.show_goal(root / "goals", "G-0001")
     assert goal["status"] == "done"
     # 只分解一次
@@ -846,6 +878,11 @@ def test_manual_recover_then_continue_after_circuit_trip(tmp_path, monkeypatch):
         context_provider=lambda goal: {}, preflight_check=_ok_preflight)
     assert continued["ok"] is True
     assert continued["stop_reason"] == "goals_done"
-    assert len(continued["published"]) == 2
-    assert len(continued["closed"]) == 2
+    # 恢复后仍按质量门禁走：1 张直发 + 1 张自愈回人审 → 1 卡在途、1 卡收口
+    assert len(continued["published"]) == 1
+    first_round = continued["runs"][0]
+    assert [i["draft_id"] for i in first_round["approve"]["healed"]] == ["D-0002"]
+    assert first_round["approve"]["misdecompose_rate"] == 0.5
+    assert len(continued["closed"]) == 1
+    assert continued["stats"] == {"claimed": 1, "done": 1, "failed": 0}
     assert continued["runs"][0]["circuit"]["allow_auto"] is True
