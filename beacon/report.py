@@ -21,16 +21,34 @@ def _headline(stats: dict) -> str:
             f"完 {stats.get('done', 0)} 张、失败 {stats.get('failed', 0)} 张")
 
 
+def _streak_label(streak_status: dict | None) -> str:
+    """「连续值守：X/N 夜」行（数据来自数据根 streak_status.json）。"""
+    if not isinstance(streak_status, dict):
+        return ""
+    if streak_status.get("error"):
+        return ""
+    streak = int(streak_status.get("streak", 0) or 0)
+    target = int(streak_status.get("target_nights",
+                                   streak_status.get("required_nights", 0))
+                 or 0)
+    if target <= 0:
+        return ""
+    return f"连续值守：{streak}/{target} 夜"
+
+
 def render_daily(stats: dict, conclusions: list[str],
                  suggestions: list[str] | None = None,
                  pending_approval: int | None = None,
                  cost_rows: list[dict] | None = None,
-                 prices: dict | None = None) -> str:
+                 prices: dict | None = None,
+                 streak_status: dict | None = None) -> str:
     """渲染晨间日报正文（Markdown）。
 
     stats: {claimed, done, failed} + 任意扩展键。
     pending_approval: 待审草稿数（>0 时正文注明「N 张待审」）。
     cost_rows: 成本列数据（可选；提供时追加「## 成本列」与合计）。
+    streak_status: 连续值守状态（可选；来自 streak_status.json，顶部加
+    「连续值守：X/N 夜」一行）。
     """
     suggestions = suggestions or []
     lines = [
@@ -39,6 +57,10 @@ def render_daily(stats: dict, conclusions: list[str],
         _headline(stats),
         "",
     ]
+    streak_line = _streak_label(streak_status)
+    if streak_line:
+        lines.append(streak_line)
+        lines.append("")
     if pending_approval is not None and int(pending_approval) > 0:
         lines.append(f"待审计：{int(pending_approval)} 张待审")
         lines.append("")
@@ -61,10 +83,14 @@ def render_digest(stats: dict, conclusions: list[str],
                   suggestions: list[str] | None = None,
                   pending_approval: int | None = None,
                   cost_rows: list[dict] | None = None,
-                  prices: dict | None = None) -> str:
+                  prices: dict | None = None,
+                  streak_status: dict | None = None) -> str:
     """晨报纯文本摘要（无 Markdown 标记，适合 IM / 短信 / 推送）。"""
     suggestions = suggestions or []
     parts = [_headline(stats)]
+    streak_line = _streak_label(streak_status)
+    if streak_line:
+        parts.append(streak_line)
     if conclusions:
         parts.append("结论：" + "；".join(str(c) for c in conclusions))
     if suggestions:
@@ -94,6 +120,65 @@ def _cost_rows(ledger_path: str | Path | None,
         return None
 
 
+def _reports_context(report_path: Path) -> tuple[Path, Path]:
+    """从晨报路径推出 (reports 根, 数据根)：<data>/reports/daily.md。"""
+    reports_root = report_path.parent
+    if reports_root.name == "reports":
+        data_root = reports_root.parent
+    else:
+        data_root = reports_root
+    return reports_root, data_root
+
+
+def _load_streak_file(data_root: Path, reports_root: Path) -> dict | None:
+    for path in (data_root / "streak_status.json",
+                 reports_root / "streak_status.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and not data.get("error"):
+            return data
+    return None
+
+
+def refresh_streak_status(report_path: str | Path,
+                          target_nights: int | None = None) -> dict | None:
+    """每日夜跑收尾的轻检查：实时跑 scripts/check_streak.py 写 streak_status.json。
+
+    不阻塞夜跑：任何异常只记审计告警并返回 None（调用方回退读旧 status 文件）。
+    """
+    report_path = Path(report_path)
+    reports_root, data_root = _reports_context(report_path)
+    try:
+        import importlib.util
+        script = (Path(__file__).resolve().parent.parent
+                  / "scripts" / "check_streak.py")
+        if not script.is_file():
+            raise FileNotFoundError(str(script))
+        spec = importlib.util.spec_from_file_location(
+            "beacon_check_streak", str(script))
+        if spec is None or spec.loader is None:
+            raise RuntimeError("无法加载 check_streak.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        status = module.run_check(
+            reports_root, data_root=data_root,
+            target_nights=target_nights, alert_on_gap=False)
+        if isinstance(status, dict) and not status.get("error"):
+            return status
+        if isinstance(status, dict) and status.get("error"):
+            log_mod.audit("beacon.log", "report.streak_check_failed",
+                          level="warning", error=str(status["error"])[:200])
+    except Exception as exc:  # noqa: BLE001 —— 轻检查失败不阻断晨报/夜跑
+        try:
+            log_mod.audit("beacon.log", "report.streak_check_failed",
+                          level="warning", error=str(exc)[:200])
+        except OSError:
+            pass
+    return _load_streak_file(data_root, reports_root)
+
+
 def _safe_url(url: str) -> str:
     """审计用 URL：去掉 query（可能有 token），只留 scheme/host/path。"""
     try:
@@ -118,31 +203,54 @@ def write_daily(report_path: str | Path, stats: dict,
                 webhook: bool = True,
                 webhook_url: str | None = None,
                 webhook_token: str | None = None,
-                opener=None) -> Path:
+                opener=None,
+                streak_check: bool = True,
+                streak_target_nights: int | None = None) -> Path:
     """晨报落盘并尝试 webhook 双通道投递，返回日报文件路径。
 
-    - 文件通道：始终落盘（reports/daily.md 等），含待审计数与成本列（有账本时）。
+    - 文件通道：始终落盘（reports/daily.md 等），含待审计数、连续值守行与成本列。
+    - 连续值守（T-1062）：写晨报前自动追加一次 `check_streak` 轻检查刷新数据根
+      `streak_status.json`（失败只告警不阻断），晨报顶部渲染「连续值守：X/N 夜」。
     - webhook 通道：可选；未配置时静默跳过；发送失败不抛异常，
       只记审计日志 report.webhook_failed（脱敏），夜跑继续。
     """
     report_path = Path(report_path)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     cost_rows = _cost_rows(ledger_path, prices)
+    streak_status = None
+    if streak_check:
+        try:
+            streak_status = refresh_streak_status(
+                report_path, target_nights=streak_target_nights)
+        except Exception as exc:  # noqa: BLE001 —— 轻检查失败只告警，不回滚晨报/夜跑
+            try:
+                log_mod.audit("beacon.log", "report.streak_check_failed",
+                              level="warning", error=str(exc)[:200])
+            except OSError:
+                pass
+            streak_status = None
+        if streak_status is None:
+            reports_root, data_root = _reports_context(report_path)
+            streak_status = _load_streak_file(data_root, reports_root)
     text = render_daily(stats, conclusions, suggestions,
                         pending_approval=pending_approval,
-                        cost_rows=cost_rows, prices=prices)
+                        cost_rows=cost_rows, prices=prices,
+                        streak_status=streak_status)
     report_path.write_text(text, encoding="utf-8")
     log_mod.audit("beacon.log", "report.daily",
                   path=str(report_path),
                   claimed=stats.get("claimed", 0),
                   done=stats.get("done", 0),
                   failed=stats.get('failed', 0),
+                  streak=(streak_status or {}).get("streak"),
+                  streak_target=(streak_status or {}).get("target_nights"),
                   pending_approval=(int(pending_approval)
                                     if pending_approval is not None else None))
     if webhook:
         digest = render_digest(stats, conclusions, suggestions,
                                pending_approval=pending_approval,
-                               cost_rows=cost_rows, prices=prices)
+                               cost_rows=cost_rows, prices=prices,
+                               streak_status=streak_status)
         send_webhook(stats, conclusions, url=webhook_url,
                      token=webhook_token, suggestions=suggestions,
                      digest=digest, opener=opener)
