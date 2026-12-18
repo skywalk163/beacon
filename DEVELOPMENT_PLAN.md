@@ -134,6 +134,9 @@
 > 质量门禁（validate_paths）改了审批语义（第2张草稿因测试碰撞被判误拆回退人审，
 > auto_published 2→1、healed 0→1），旧测试断言没跟上。发 T-1069（F-3）修测试到新语义
 > （要求 auto_published==1 且 healed>=1 + 质量统计佐证，不许放宽断言或关质量门禁）。
+> **T-1069 已 land（e9202dc）**：20 passed，生产代码一行未改；Windows 全量回归
+> **583 passed / 1 skipped / 0 failed**——灯台测试基线在 Windows 真机环境全绿。
+> 唯一 skip 是 POSIX-only 用例（PATH 里的 sh 垫片导致，按设计跳过）。
 
 ## 二、实施阶段（会话数口径）
 
