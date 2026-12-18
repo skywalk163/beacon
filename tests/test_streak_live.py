@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -407,9 +408,14 @@ def test_drill_date_format_is_validated(tmp_path):
 # ---------------------------------------------------------------------------
 
 def _run_cli(*args: str) -> subprocess.CompletedProcess:
+    """统一 UTF-8 解码 + 强制子进程 UTF-8 输出（Windows GBK 控制台不假红）。"""
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
-        cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+        cwd=str(ROOT), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", env=env, timeout=120)
 
 
 def test_cli_three_nights_exit_zero(tmp_path):
@@ -443,13 +449,108 @@ def test_cli_missing_dir_exit_two(tmp_path):
     assert proc.returncode == 2
 
 
+_SYNTHETIC_MARKERS = ("synthetic", "fake", "mock", "fixture", "example")
+
+
+def _night_dir_problem(night: Path) -> str:
+    """返回判红原因；空串表示可验证的真产物夜跑目录。"""
+    low = night.name.lower()
+    if any(marker in low for marker in _SYNTHETIC_MARKERS):
+        return "目录名带合成标记"
+    verify = night / "verify_nogateway.json"
+    if not verify.is_file():
+        return "缺少 verify_nogateway.json"
+    try:
+        data = json.loads(verify.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"verify_nogateway.json 无法解析: {exc}"
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return "verify_nogateway.json 的 ok 不是 true"
+    if any(data.get(k) is True for k in _SYNTHETIC_MARKERS):
+        return "verify 产物带合成标记"
+    return ""
+
+
+def _night_dir_problems(reports: Path) -> dict[str, str]:
+    problems: dict[str, str] = {}
+    for night in sorted(reports.glob("night-*")):
+        if not night.is_dir():
+            continue
+        problem = _night_dir_problem(night)
+        if problem:
+            problems[night.name] = problem
+    return problems
+
+
 def test_repo_reports_has_no_committed_fake_night_dirs():
-    """合成夜跑目录不得提交进仓库冒充真连续达标（真产物在 .beacon-data/）。"""
+    """仓库内 night 目录必须是可验证的真产物（允许真值机产物，拒绝合成伪造）。"""
     reports = ROOT / "reports"
     if not reports.is_dir():
         pytest.skip("reports/ 不存在")
-    nights = sorted(p.name for p in reports.glob("night-*"))
-    assert nights == [], f"仓库里出现了夜跑目录，请确认不是合成产物：{nights}"
+    problems = _night_dir_problems(reports)
+    assert problems == {}, (
+        "仓库内的 night 目录必须是可验证的真产物"
+        f"（含 verify_nogateway.json 且 ok=true）：{problems}")
+
+
+def test_night_dir_whitelist_accepts_verified_real_artifact_and_rejects_fake(tmp_path):
+    """白名单规则自证：真产物放行；缺 verify / ok=false / 合成标记判红。"""
+    real = tmp_path / "night-2026-12-17-nogateway"
+    _write_json(real / "verify_nogateway.json", {
+        "ok": True, "claimed": 5, "done": 5, "failed": 0,
+    })
+    assert _night_dir_problem(real) == ""
+
+    missing = tmp_path / "night-2026-12-18"
+    missing.mkdir()
+    assert "缺少 verify_nogateway.json" in _night_dir_problem(missing)
+
+    failed = tmp_path / "night-2026-12-19"
+    _write_json(failed / "verify_nogateway.json", {"ok": False})
+    assert "ok 不是 true" in _night_dir_problem(failed)
+
+    synthetic = tmp_path / "night-2026-12-20-synthetic"
+    _write_json(synthetic / "verify_nogateway.json", {"ok": True})
+    assert "合成标记" in _night_dir_problem(synthetic)
+
+    flagged = tmp_path / "night-2026-12-21"
+    _write_json(flagged / "verify_nogateway.json", {
+        "ok": True, "synthetic": True,
+    })
+    assert "合成标记" in _night_dir_problem(flagged)
+
+
+def test_run_cli_decodes_utf8_under_simulated_gbk_console(monkeypatch):
+    """跨平台回归：模拟 Windows GBK 控制台子进程输出 UTF-8 中文。
+
+    反证：若 _run_cli 去掉 encoding='utf-8'（text=True 按 GBK 严格解码），
+    此处 raw.decode('gbk') 会抛 UnicodeDecodeError，本用例必红。
+    """
+    raw = '{"ok": false, "reason": "连续三夜未通过: 中文 JSON"}\n'.encode("utf-8")
+    seen: dict = {}
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        seen.update(kwargs)
+        # Windows GBK 控制台：未显式指定 encoding 时 text=True 按 GBK 解码
+        encoding = kwargs.get("encoding") or (
+            "gbk" if kwargs.get("text") else None)
+        errors = kwargs.get("errors") or "strict"
+        stdout = raw.decode(encoding, errors) if encoding else raw
+        return subprocess.CompletedProcess(cmd, 1, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    proc = _run_cli("ignored", "--json")
+    monkeypatch.setattr(subprocess, "run", real_run)
+
+    assert proc.returncode == 1
+    payload = json.loads(proc.stdout)
+    assert payload["reason"] == "连续三夜未通过: 中文 JSON"
+    assert seen.get("encoding") == "utf-8"
+    assert seen.get("errors") == "replace"
+    env = seen.get("env") or {}
+    assert env.get("PYTHONUTF8") == "1"
+    assert env.get("PYTHONIOENCODING") == "utf-8"
 
 
 def test_reports_readme_documents_that_night_dirs_stay_out_of_git():
