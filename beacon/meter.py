@@ -55,6 +55,8 @@ def parse_frame(raw: str | dict) -> dict:
         "turn": _pick_numbers(data.get("turn") or {}),
         "session": _pick_numbers(data.get("session") or {}),
     }
+    if data.get("model"):
+        frame["model"] = str(data["model"])
     # 允许平铺写法（不带 turn/session 嵌套）
     if not frame["turn"] and not frame["session"]:
         flat = _pick_numbers(data)
@@ -160,3 +162,111 @@ def load_frames(path: str | Path) -> list[dict]:
             continue
         frames.append(parse_frame(line))
     return frames
+
+
+# ---------------------------------------------------------------------------
+# 真实网关 usage 采集（T-1049）
+# ---------------------------------------------------------------------------
+
+def _first_int(container: dict, *keys: str) -> int | None:
+    """按顺序取第一个非空整数值；缺失/非法返回 None（缺测不当 0）。"""
+    if not isinstance(container, dict):
+        return None
+    for key in keys:
+        if key not in container or container[key] is None:
+            continue
+        try:
+            return int(container[key])
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def parse_usage(raw: dict) -> dict:
+    """归一化 OpenAI 兼容网关的 usage（真实形态：prompt/completion_tokens）。
+
+    接受完整响应（带 ``usage``，如 8326 网关 /v1/chat/completions 返回）或
+    单独的 usage 对象。返回：
+        {input_tokens, output_tokens, cache_read_tokens,
+         cache_write_tokens, total_tokens, model}
+    字段缺失保留 None（缺测不当 0）；无任何 token 字段抛 MeterError。
+    """
+    if not isinstance(raw, dict):
+        raise MeterError(f"网关响应/usage 类型非法：{type(raw)!r}")
+    if isinstance(raw.get("usage"), dict):
+        usage = raw["usage"]
+        model = raw.get("model")
+    else:
+        usage = raw
+        model = raw.get("model")
+    if not isinstance(usage, dict) or not usage:
+        raise MeterError("网关响应缺 usage 字段")
+    prompt_tokens = _first_int(usage, "prompt_tokens")
+    input_tokens = _first_int(usage, "input_tokens")
+    output_tokens = _first_int(usage, "completion_tokens", "output_tokens")
+    total_tokens = _first_int(usage, "total_tokens")
+    cache_read = _first_int(
+        usage, "cache_read_tokens", "cache_read_input_tokens")
+    if cache_read is None:
+        for details_key in ("prompt_tokens_details",
+                            "input_tokens_details"):
+            details = usage.get(details_key)
+            if isinstance(details, dict):
+                cache_read = _first_int(
+                    details, "cached_tokens", "cache_read_tokens")
+                if cache_read is not None:
+                    break
+    cache_write = _first_int(
+        usage, "cache_write_tokens", "cache_creation_input_tokens")
+    # OpenAI 兼容口径：prompt_tokens 含 cached_tokens 子集；meter 的
+    # input_tokens 是未命中缓存的输入桶，需扣除 cached 避免与 cache_read
+    # 重复计数。Anthropic 式单独给 input_tokens 的保持不变。
+    if input_tokens is None and prompt_tokens is not None:
+        input_tokens = prompt_tokens
+        if cache_read is not None and 0 <= cache_read <= prompt_tokens:
+            input_tokens = prompt_tokens - cache_read
+    if input_tokens is None and output_tokens is None and total_tokens is None:
+        raise MeterError(f"usage 无 token 字段：{str(usage)[:120]}")
+    if (total_tokens is None and input_tokens is not None
+            and output_tokens is not None):
+        total_tokens = input_tokens + output_tokens
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "total_tokens": total_tokens,
+        "model": str(model or usage.get("model") or ""),
+    }
+
+
+def usage_to_turn(usage: dict) -> dict:
+    """把归一化 usage 转成 meter 本轮（turn）字段形态。"""
+    return {
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+        "cache_read_tokens": usage.get("cache_read_tokens"),
+        "cache_write_tokens": usage.get("cache_write_tokens"),
+    }
+
+
+def response_to_frame(response: dict, session_id: str, agent: str,
+                      model: str | None = None) -> dict:
+    """把一次真实网关响应转成统计帧（供账本/聚合直接消费）。"""
+    if not session_id:
+        raise MeterError("response_to_frame 需要 session_id")
+    if not agent:
+        raise MeterError("response_to_frame 需要 agent")
+    usage = parse_usage(response)
+    turn = usage_to_turn(usage)
+    frame = {
+        "session_id": str(session_id),
+        "agent": str(agent),
+        "turn": turn,
+        # 单次调用即一次会话累计桶（缓存读与输入同源）
+        "session": dict(turn),
+    }
+    resolved_model = model or usage.get("model") or ""
+    if resolved_model:
+        frame["model"] = resolved_model
+    return frame
