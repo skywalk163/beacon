@@ -39,6 +39,8 @@ from . import approval as approval_mod
 from . import dispatcher as disp_mod
 from . import goals as goals_mod
 from . import harness_client as hc_mod
+from . import ledger as ledger_mod
+from . import llm_client as llm_mod
 from . import log as log_mod
 from . import preflight as preflight_mod
 from . import report as report_mod
@@ -173,6 +175,50 @@ def _goal_has_drafts(drafts_dir: Path, goal_id: str) -> bool:
     return False
 
 
+def _resolve_ledger_path(root: Path, config: dict,
+                         env: dict | None = None) -> Path:
+    """账本路径：配置 ledger_path（或 BEACON_LEDGER_PATH）优先，
+    缺省指向数据根 ledger.jsonl（T-1060）。"""
+    raw = str(config.get("ledger_path") or "").strip()
+    if not raw and env:
+        raw = str(env.get("BEACON_LEDGER_PATH") or "").strip()
+    if not raw:
+        return root / "ledger.jsonl"
+    path = Path(raw)
+    return path if path.is_absolute() else root / path
+
+
+def _record_decompose_usage(ledger_path: Path, goal_id: str,
+                            usage_records: list, *,
+                            log_file: Path) -> list[dict]:
+    """把分解阶段捕获的网关 usage 落成 card_usage（best-effort）。
+
+    失败只写审计告警、不抛出：落账是增强步骤，绝不阻断分解主流程。
+    """
+    written: list[dict] = []
+    for record in usage_records or []:
+        payload = record.get("usage") if isinstance(record, dict) else None
+        if not isinstance(payload, dict) or not payload:
+            continue
+        model = str(record.get("model") or payload.get("model") or "")
+        response: dict = {"usage": dict(payload)}
+        if model:
+            response["model"] = model
+        try:
+            written.append(ledger_mod.record_gateway_usage(
+                ledger_path, goal_id, response,
+                session_id=f"decompose:{goal_id}", agent="beacon",
+                model=model or None, goal_id=goal_id))
+        except Exception as exc:  # noqa: BLE001 —— 落账失败不阻断分解
+            try:
+                log_mod.audit(log_file, "orchestrator.ledger_failed",
+                              level="warning", goal_id=goal_id,
+                              error=str(exc)[:200])
+            except OSError:
+                pass
+    return written
+
+
 # ---------------------------------------------------------------------------
 # 各阶段
 # ---------------------------------------------------------------------------
@@ -274,6 +320,7 @@ def run_once(config: dict | None = None, *,
     report_path = _resolve(root_path, config.get("daily_report",
                                                  "reports/daily.md"))
     log_file = _resolve(root_path, config.get("log_file", "beacon.log"))
+    ledger_path = _resolve_ledger_path(root_path, config, env)
     agents_csv = _resolve_config_file(
         root_path, config.get("agents_csv", "config/agents.csv"))
     rules_path = _resolve_config_file(
@@ -361,13 +408,17 @@ def run_once(config: dict | None = None, *,
                 {"goal_id": goal_id, "title": str(goal.get("title", ""))})
             continue
         try:
-            drafts = _decompose_goal(
-                goal, harness=harness, context_provider=context_provider,
-                rules_path=rules_path, drafts_dir=drafts_dir,
-                log_file=log_file)
+            with llm_mod.capture_usage() as usage_records:
+                drafts = _decompose_goal(
+                    goal, harness=harness, context_provider=context_provider,
+                    rules_path=rules_path, drafts_dir=drafts_dir,
+                    log_file=log_file)
+            ledger_entries = _record_decompose_usage(
+                ledger_path, goal_id, usage_records, log_file=log_file)
             decompose_info["decomposed"].append(
                 {"goal_id": goal_id, "count": len(drafts),
-                 "draft_ids": [str(d.get("id")) for d in drafts]})
+                 "draft_ids": [str(d.get("id")) for d in drafts],
+                 "usage_entries": len(ledger_entries)})
         except Exception as exc:  # noqa: BLE001
             decompose_info["errors"].append(
                 {"goal_id": goal_id, "error": str(exc)})
@@ -537,20 +588,23 @@ def run_once(config: dict | None = None, *,
             + (f"；现场快照 {snapshot_path}" if snapshot_path else ""))
     if pending_approval > 0:
         suggestions.append(f"待审计：{pending_approval} 张待审")
-    ledger_raw = str(config.get("ledger_path") or "").strip()
-    ledger_path = None
-    if ledger_raw:
-        ledger_path = (Path(ledger_raw) if Path(ledger_raw).is_absolute()
-                       else root / ledger_raw)
     if dry_run:
+        preview_cost_rows = None
+        try:
+            from . import cost_report as cost_mod
+            preview_cost_rows = cost_mod.card_cost_rows(ledger_path)
+        except Exception:  # noqa: BLE001 —— 成本列读账本失败不拖垮预演
+            preview_cost_rows = None
         report_info = {
             "path": str(report_path),
             "written": False,
             "stats": stats,
             "pending_approval": pending_approval,
+            "ledger_path": str(ledger_path),
             "preview": report_mod.render_daily(
                 stats, conclusions, suggestions,
-                pending_approval=pending_approval),
+                pending_approval=pending_approval,
+                cost_rows=preview_cost_rows),
         }
     else:
         try:
@@ -560,7 +614,8 @@ def run_once(config: dict | None = None, *,
                 ledger_path=ledger_path)
             report_info = {"path": str(written), "written": True,
                            "stats": stats,
-                           "pending_approval": pending_approval}
+                           "pending_approval": pending_approval,
+                           "ledger_path": str(ledger_path)}
         except Exception as exc:  # noqa: BLE001
             report_info = {"path": str(report_path), "written": False,
                            "stats": stats,

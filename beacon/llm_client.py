@@ -18,8 +18,10 @@ lightharness 自身 .env 指向的 8326 网关）兜底拿 JSON——不做任�
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -79,13 +81,78 @@ def resolve_config(env: dict | None = None) -> dict:
             "model": model, "timeout": timeout}
 
 
+# T-1060：usage 捕获（thread-local 栈）。
+# orchestrator 在分解阶段进入 capture_usage()，即便调用方（如 harness_client）
+# 仍按旧的 chat(...) 不带 return_usage 调用，usage 也会被收集到当前作用域的
+# 列表里，供编排器落账；不影响 chat 的默认返回类型（仍为 str）。
+_CAPTURE_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def capture_usage():
+    """捕获当前线程内 chat() 返回的 usage 记录（只读旁路，不改返回值）。
+
+    用法::
+
+        with llm_client.capture_usage() as usage_records:
+            content = llm_client.chat(system, user, ...)
+    """
+    stack = getattr(_CAPTURE_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _CAPTURE_LOCAL.stack = stack
+    bucket: list[dict] = []
+    stack.append(bucket)
+    try:
+        yield bucket
+    finally:
+        try:
+            stack.remove(bucket)
+        except ValueError:
+            pass
+
+
+def _publish_usage(record: dict) -> None:
+    stack = getattr(_CAPTURE_LOCAL, "stack", None) or []
+    for bucket in stack:
+        bucket.append(record)
+
+
+def extract_usage(data: dict) -> dict:
+    """从网关响应里取 usage，兼容 8326 网关两种形态。
+
+    优先 ``choices[0].message.usage``，其次顶层 ``usage``；结果里附带
+    model（响应顶层 model），供账本按模型计价。缺失时返回 {}（不编造）。
+    """
+    if not isinstance(data, dict):
+        return {}
+    usage: dict = {}
+    choices = data.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        message = choices[0].get("message") or {}
+        if isinstance(message, dict) and isinstance(message.get("usage"), dict) \
+                and message.get("usage"):
+            usage = dict(message["usage"])
+    if not usage and isinstance(data.get("usage"), dict) and data.get("usage"):
+        usage = dict(data["usage"])
+    if usage:
+        model = str(data.get("model") or "")
+        if model and not usage.get("model"):
+            usage["model"] = model
+    return usage
+
+
 def chat(system: str, user: str, *,
          env: dict | None = None,
          opener=None,
-         transport=None) -> str:
+         transport=None,
+         return_usage: bool = False):
     """一发一收纯文本对话（OpenAI 兼容 /chat/completions）。
 
-    返回 assistant content；失败抛 LLMError（结构化，不静默）。
+    默认返回 assistant content（str）；``return_usage=True`` 时返回
+    ``{"content": ..., "usage": {...}}``（usage 取 choices[0].message.usage
+    或顶层 usage，兼容 8326 网关形态；缺 usage 时为 {}）。
+    失败抛 LLMError（结构化，不静默）。
     transport 可注入（测试不连真网关）：transport(url, payload, headers,
     timeout) -> dict。
     """
@@ -142,6 +209,15 @@ def chat(system: str, user: str, *,
         content = str(message.get("content") or "")
         if not content.strip():
             raise LLMError("模型返回空内容", code="empty_content")
+        usage = extract_usage(data)
+        # 旁路捕获：供 orchestrator 落账（无 usage 时不推空记录）
+        if usage:
+            _publish_usage({
+                "usage": dict(usage),
+                "model": str(usage.get("model") or config.get("model") or ""),
+            })
+        if return_usage:
+            return {"content": content, "usage": usage}
         return content
     except LLMError as exc:
         _trace({"error": exc.code})  # 失败：只记错误字段名，不含值
