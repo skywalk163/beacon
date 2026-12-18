@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from . import paths as paths_mod
+
 # 目标状态：新增时不写 status（视为 active），update_status 写入这三个之一
 VALID_STATUSES = ("done", "partial", "blocked")
 DEFAULT_PRIORITY = "P2"
@@ -63,7 +65,7 @@ def _coerce(value: str):
 def dump_frontmatter(meta: dict, body: str) -> str:
     """把 frontmatter 字典写回文件，键序固定，正文原样保留。"""
     keys = ["id", "title", "priority", "deadline", "auto_decompose",
-            "owner", "status"]
+            "owner", "org", "team", "status"]
     lines = ["---"]
     for key in keys:
         if key not in meta:
@@ -90,12 +92,24 @@ def find_goal_file(goals_dir: Path, goal_id: str) -> Path:
     return matches[0]
 
 
-def read_goal(goals_dir: Path, goal_id: str) -> dict:
-    """读目标：{meta, body, path}。无 status 字段时补 active。"""
+def _ensure_visible(meta: dict, scope: dict | None,
+                    enabled: bool | None, goal_id: str) -> None:
+    """T-1074：ORG_V2_ENABLED=on 时按 org/team 隔离，越界视为不可见。"""
+    if not paths_mod.tenant_matches(meta, scope, enabled=enabled):
+        raise GoalError(f"目标不存在或当前租户不可见：{goal_id}")
+
+
+def read_goal(goals_dir: Path, goal_id: str, scope: dict | None = None,
+              enabled: bool | None = None) -> dict:
+    """读目标：{meta, body, path}。无 status 字段时补 active。
+
+    T-1074：传 scope 且 ORG_V2_ENABLED=on 时做租户隔离（越界抛 GoalError）。
+    """
     path = find_goal_file(goals_dir, goal_id)
     meta, body = parse_frontmatter(path.read_text(encoding="utf-8"))
     meta.setdefault("status", "active")
     meta["_path"] = str(path)
+    _ensure_visible(meta, scope, enabled, goal_id)
     return meta
 
 
@@ -121,8 +135,13 @@ def _slug(title: str) -> str:
 
 def add_goal(goals_dir: Path, title: str, priority: str = DEFAULT_PRIORITY,
              deadline: str = "", auto_decompose: bool = True,
-             owner: str = "", body: str = "") -> dict:
-    """新增目标：生成 id、写 frontmatter + 正文，返回读回的目标字典。"""
+             owner: str = "", body: str = "",
+             org: str = "", team: str = "") -> dict:
+    """新增目标：生成 id、写 frontmatter + 正文，返回读回的目标字典。
+
+    T-1074：ORG_V2_ENABLED=on 或显式传入 org/team 时，记录与文件名都带
+    org/team 维度；否则保持 V10 老语义（文件名/字段逐字节一致）。
+    """
     if not title or not title.strip():
         raise GoalError("目标标题不能为空")
     goals_dir.mkdir(parents=True, exist_ok=True)
@@ -135,13 +154,26 @@ def add_goal(goals_dir: Path, title: str, priority: str = DEFAULT_PRIORITY,
         "auto_decompose": auto_decompose,
         "owner": owner,
     }
-    path = goals_dir / f"{goal_id}-{_slug(title)}.md"
+    enabled = paths_mod.org_v2_enabled()
+    use_tenant = bool(org or team or enabled)
+    legacy_name = f"{goal_id}-{_slug(title)}.md"
+    if use_tenant:
+        scope = paths_mod.resolve_scope(org or None, team or None)
+        meta["org"] = scope["org"]
+        meta["team"] = scope["team"]
+        filename = paths_mod.scoped_filename(
+            legacy_name, scope["org"], scope["team"])
+    else:
+        filename = legacy_name
+    path = goals_dir / filename
     path.write_text(dump_frontmatter(meta, body), encoding="utf-8")
     return read_goal(goals_dir, goal_id)
 
 
-def list_goals(goals_dir: Path, status: str | None = None) -> list[dict]:
-    """列出全部目标，按 priority（P1 优先）与 id 排序；可过滤状态。"""
+def list_goals(goals_dir: Path, status: str | None = None,
+               scope: dict | None = None,
+               enabled: bool | None = None) -> list[dict]:
+    """列出全部目标，按 priority（P1 优先）与 id 排序；可过滤状态/租户。"""
     if not goals_dir.exists():
         return []
     goals = []
@@ -153,6 +185,8 @@ def list_goals(goals_dir: Path, status: str | None = None) -> list[dict]:
         meta["_path"] = str(path)
         if status is not None and meta["status"] != status:
             continue
+        if not paths_mod.tenant_matches(meta, scope, enabled=enabled):
+            continue
         goals.append(meta)
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     goals.sort(key=lambda g: (order.get(str(g.get("priority", "P2")), 9),
@@ -160,12 +194,15 @@ def list_goals(goals_dir: Path, status: str | None = None) -> list[dict]:
     return goals
 
 
-def show_goal(goals_dir: Path, goal_id: str) -> dict:
-    """查单个目标（不存在抛 GoalError）。"""
-    return read_goal(goals_dir, goal_id)
+def show_goal(goals_dir: Path, goal_id: str, scope: dict | None = None,
+              enabled: bool | None = None) -> dict:
+    """查单个目标（不存在或越界抛 GoalError）。"""
+    return read_goal(goals_dir, goal_id, scope=scope, enabled=enabled)
 
 
-def update_status(goals_dir: Path, goal_id: str, status: str) -> dict:
+def update_status(goals_dir: Path, goal_id: str, status: str,
+                  scope: dict | None = None,
+                  enabled: bool | None = None) -> dict:
     """更新目标状态（done|partial|blocked），写回不丢正文。"""
     if status not in VALID_STATUSES:
         raise GoalError(
@@ -173,14 +210,16 @@ def update_status(goals_dir: Path, goal_id: str, status: str) -> dict:
     path = find_goal_file(goals_dir, goal_id)
     text = path.read_text(encoding="utf-8")
     meta, body = parse_frontmatter(text)
+    _ensure_visible(meta, scope, enabled, goal_id)
     meta["status"] = status
     path.write_text(dump_frontmatter(meta, body), encoding="utf-8")
     return read_goal(goals_dir, goal_id)
 
 
-def goal_summary(goals_dir: Path) -> dict:
-    """队列总览：各状态计数 + 总数。"""
-    goals = list_goals(goals_dir)
+def goal_summary(goals_dir: Path, scope: dict | None = None,
+                 enabled: bool | None = None) -> dict:
+    """队列总览：各状态计数 + 总数（可按租户隔离）。"""
+    goals = list_goals(goals_dir, scope=scope, enabled=enabled)
     counts = {"active": 0, "done": 0, "partial": 0, "blocked": 0}
     for g in goals:
         key = str(g.get("status", "active"))

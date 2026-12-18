@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import log as log_mod
+from . import paths as paths_mod
 
 
 def _headline(stats: dict) -> str:
@@ -41,7 +42,8 @@ def render_daily(stats: dict, conclusions: list[str],
                  pending_approval: int | None = None,
                  cost_rows: list[dict] | None = None,
                  prices: dict | None = None,
-                 streak_status: dict | None = None) -> str:
+                 streak_status: dict | None = None,
+                 tenant: dict | None = None) -> str:
     """渲染晨间日报正文（Markdown）。
 
     stats: {claimed, done, failed} + 任意扩展键。
@@ -60,6 +62,9 @@ def render_daily(stats: dict, conclusions: list[str],
     streak_line = _streak_label(streak_status)
     if streak_line:
         lines.append(streak_line)
+        lines.append("")
+    if isinstance(tenant, dict) and tenant.get("org"):
+        lines.append(f"租户：{tenant.get('org')}/{tenant.get('team', '')}")
         lines.append("")
     if pending_approval is not None and int(pending_approval) > 0:
         lines.append(f"待审计：{int(pending_approval)} 张待审")
@@ -84,13 +89,16 @@ def render_digest(stats: dict, conclusions: list[str],
                   pending_approval: int | None = None,
                   cost_rows: list[dict] | None = None,
                   prices: dict | None = None,
-                  streak_status: dict | None = None) -> str:
+                  streak_status: dict | None = None,
+                  tenant: dict | None = None) -> str:
     """晨报纯文本摘要（无 Markdown 标记，适合 IM / 短信 / 推送）。"""
     suggestions = suggestions or []
     parts = [_headline(stats)]
     streak_line = _streak_label(streak_status)
     if streak_line:
         parts.append(streak_line)
+    if isinstance(tenant, dict) and tenant.get("org"):
+        parts.append(f"租户：{tenant.get('org')}/{tenant.get('team', '')}")
     if conclusions:
         parts.append("结论：" + "；".join(str(c) for c in conclusions))
     if suggestions:
@@ -106,18 +114,52 @@ def render_digest(stats: dict, conclusions: list[str],
     return "\n".join(parts)
 
 
+def _ledger_tenant_map(ledger_path: str | Path) -> dict:
+    """T-1074：从账本 card_id 读 org/team 归属（给晨报成本列做租户过滤）。"""
+    try:
+        from . import ledger as ledger_mod
+        entries = ledger_mod.read_entries(ledger_path)
+    except Exception:  # noqa: BLE001
+        return {}
+    mapping: dict = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("card_id") or "")
+        if not cid:
+            continue
+        if entry.get("org") or entry.get("team"):
+            mapping[cid] = {
+                "org": entry.get("org") or paths_mod.DEFAULT_ORG,
+                "team": entry.get("team") or paths_mod.DEFAULT_TEAM,
+            }
+    return mapping
+
+
 def _cost_rows(ledger_path: str | Path | None,
                prices: dict | None) -> list[dict] | None:
     if not ledger_path:
         return None
     try:
         from . import cost_report as cost_mod
-        return cost_mod.card_cost_rows(ledger_path, prices=prices)
+        rows = cost_mod.card_cost_rows(ledger_path, prices=prices)
+        tenants = _ledger_tenant_map(ledger_path)
+        for row in rows:
+            tenant = tenants.get(str(row.get("card_id") or ""))
+            if tenant:
+                row.update(tenant)
+        return rows
     except Exception as exc:  # noqa: BLE001
         # 成本列读账本失败不应拖垮晨报
         log_mod.audit("beacon.log", "report.cost_failed",
                       error=str(exc), ledger=str(ledger_path))
         return None
+
+
+def filter_report_rows(rows, scope: dict | None = None,
+                       enabled: bool | None = None) -> list:
+    """报表/晨报行级租户过滤（与 CLI/webhook 共用 paths 隔离判据）。"""
+    return paths_mod.query_records_for_scope(rows, scope, enabled=enabled)
 
 
 def _reports_context(report_path: Path) -> tuple[Path, Path]:
@@ -205,7 +247,10 @@ def write_daily(report_path: str | Path, stats: dict,
                 webhook_token: str | None = None,
                 opener=None,
                 streak_check: bool = True,
-                streak_target_nights: int | None = None) -> Path:
+                streak_target_nights: int | None = None,
+                org: str | None = None,
+                team: str | None = None,
+                scope: dict | None = None) -> Path:
     """晨报落盘并尝试 webhook 双通道投递，返回日报文件路径。
 
     - 文件通道：始终落盘（reports/daily.md 等），含待审计数、连续值守行与成本列。
@@ -215,8 +260,18 @@ def write_daily(report_path: str | Path, stats: dict,
       只记审计日志 report.webhook_failed（脱敏），夜跑继续。
     """
     report_path = Path(report_path)
+    enabled = paths_mod.org_v2_enabled()
+    tenant_scope: dict | None = None
+    if enabled:
+        tenant_scope = scope or paths_mod.resolve_scope(org, team)
+        # T-1074：晨报/报表隔离——文件名带 org/team，成本行只留当前租户
+        report_path = paths_mod.scoped_report_path(
+            report_path, tenant_scope["org"], tenant_scope["team"])
     report_path.parent.mkdir(parents=True, exist_ok=True)
     cost_rows = _cost_rows(ledger_path, prices)
+    if enabled and cost_rows is not None:
+        cost_rows = paths_mod.query_records_for_scope(
+            cost_rows, tenant_scope, enabled=True)
     streak_status = None
     if streak_check:
         try:
@@ -235,22 +290,33 @@ def write_daily(report_path: str | Path, stats: dict,
     text = render_daily(stats, conclusions, suggestions,
                         pending_approval=pending_approval,
                         cost_rows=cost_rows, prices=prices,
-                        streak_status=streak_status)
+                        streak_status=streak_status,
+                        tenant=tenant_scope)
+    if enabled and tenant_scope:
+        # 记录维度：晨报记录本身带 org/team frontmatter（只在 v2 开启时）
+        text = (f"---\norg: {tenant_scope['org']}\n"
+                f"team: {tenant_scope['team']}\n---\n") + text
     report_path.write_text(text, encoding="utf-8")
-    log_mod.audit("beacon.log", "report.daily",
-                  path=str(report_path),
-                  claimed=stats.get("claimed", 0),
-                  done=stats.get("done", 0),
-                  failed=stats.get('failed', 0),
-                  streak=(streak_status or {}).get("streak"),
-                  streak_target=(streak_status or {}).get("target_nights"),
-                  pending_approval=(int(pending_approval)
-                                    if pending_approval is not None else None))
+    audit_fields = {
+        "path": str(report_path),
+        "claimed": stats.get("claimed", 0),
+        "done": stats.get("done", 0),
+        "failed": stats.get('failed', 0),
+        "streak": (streak_status or {}).get("streak"),
+        "streak_target": (streak_status or {}).get("target_nights"),
+        "pending_approval": (int(pending_approval)
+                             if pending_approval is not None else None),
+    }
+    if enabled and tenant_scope:
+        audit_fields["org"] = tenant_scope["org"]
+        audit_fields["team"] = tenant_scope["team"]
+    log_mod.audit("beacon.log", "report.daily", **audit_fields)
     if webhook:
         digest = render_digest(stats, conclusions, suggestions,
                                pending_approval=pending_approval,
                                cost_rows=cost_rows, prices=prices,
-                               streak_status=streak_status)
+                               streak_status=streak_status,
+                               tenant=tenant_scope)
         send_webhook(stats, conclusions, url=webhook_url,
                      token=webhook_token, suggestions=suggestions,
                      digest=digest, opener=opener)

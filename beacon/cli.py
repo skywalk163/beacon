@@ -22,6 +22,7 @@ from . import credential as credential_mod
 from . import goals as goals_mod
 from . import log as log_mod
 from . import orchestrator as orch_mod
+from . import paths as paths_mod
 from . import preflight as preflight_mod
 
 
@@ -41,17 +42,30 @@ def _resolve_paths(config: dict) -> dict:
     }
 
 
+def _tenant_context(args: argparse.Namespace) -> tuple[bool, dict]:
+    """T-1074：返回 (ORG_V2_ENABLED 是否开启, 当前操作者 org/team scope)。"""
+    enabled = paths_mod.org_v2_enabled()
+    scope = paths_mod.resolve_scope(
+        getattr(args, "org", None), getattr(args, "team", None))
+    return enabled, scope
+
+
 def cmd_add(args: argparse.Namespace, config: dict) -> int:
     paths = _resolve_paths(config)
+    enabled, scope = _tenant_context(args)
     goal = goals_mod.add_goal(
         paths["goals_dir"], args.title,
         priority=args.priority, deadline=args.deadline or "",
         auto_decompose=not args.no_auto_decompose,
         owner=args.owner or "",
         body=args.body or "",
+        org=scope["org"] if enabled else "",
+        team=scope["team"] if enabled else "",
     )
-    log_mod.audit(paths["log_file"], "goal.add",
-                  goal_id=goal["id"], priority=goal["priority"])
+    fields = {"goal_id": goal["id"], "priority": goal["priority"]}
+    if enabled:
+        fields.update({"org": scope["org"], "team": scope["team"]})
+    log_mod.audit(paths["log_file"], "goal.add", **fields)
     print(f"已新增目标 {goal['id']}：{goal['title']}")
     print(f"  文件：{goal['_path']}")
     return 0
@@ -59,18 +73,31 @@ def cmd_add(args: argparse.Namespace, config: dict) -> int:
 
 def cmd_drafts(args: argparse.Namespace, config: dict) -> int:
     paths = _resolve_paths(config)
+    enabled, scope = _tenant_context(args)
     drafts = paths["drafts_dir"]
     if not drafts.exists():
         print(f"草稿目录 {drafts} 尚未建立（分解器在后续卡 T-0945 落地）。")
         return 0
     files = sorted(drafts.glob("*.md"))
-    if not files:
-        print("草稿队列为空。")
-        return 0
-    print(f"草稿队列（{len(files)} 条）：")
+    visible = []
+    hidden = 0
     for path in files:
         meta, _ = goals_mod.parse_frontmatter(
             path.read_text(encoding="utf-8"))
+        if enabled and not paths_mod.tenant_matches(meta, scope,
+                                                    enabled=True):
+            hidden += 1
+            continue
+        visible.append((path, meta))
+    if enabled and hidden:
+        log_mod.audit(paths["log_file"], "org.query_filtered",
+                      resource="drafts", hidden=hidden,
+                      org=scope["org"], team=scope["team"])
+    if not visible:
+        print("草稿队列为空。")
+        return 0
+    print(f"草稿队列（{len(visible)} 条）：")
+    for path, meta in visible:
         risk = meta.get("risk", "?")
         print(f"  {meta.get('id', path.stem)}  risk={risk}  {path.name}")
     return 0
@@ -78,23 +105,48 @@ def cmd_drafts(args: argparse.Namespace, config: dict) -> int:
 
 def cmd_status(args: argparse.Namespace, config: dict) -> int:
     paths = _resolve_paths(config)
+    enabled, scope = _tenant_context(args)
     if args.goal:
-        goal = goals_mod.show_goal(paths["goals_dir"], args.goal)
+        try:
+            goal = goals_mod.show_goal(
+                paths["goals_dir"], args.goal,
+                scope=scope if enabled else None, enabled=enabled)
+        except goals_mod.GoalError:
+            if enabled:
+                # T-1074：跨租户直查一律留痕（0 次成功 + 审计）
+                log_mod.audit(paths["log_file"], "org.out_of_bounds_query",
+                              level="warning", resource="goal",
+                              target=args.goal, org=scope["org"],
+                              team=scope["team"])
+            raise
         body = Path(goal["_path"]).read_text(encoding="utf-8")
         _, body = goals_mod.parse_frontmatter(body)
         print(f"== {goal['id']} {goal['title']} ==")
         for key in ("priority", "deadline", "auto_decompose", "owner",
-                    "status"):
+                    "org", "team", "status"):
             if key in goal:
                 print(f"  {key}: {goal[key]}")
         if body.strip():
             print("\n" + body.strip())
         return 0
-    summary = goals_mod.goal_summary(paths["goals_dir"])
+    summary = goals_mod.goal_summary(
+        paths["goals_dir"], scope=scope if enabled else None,
+        enabled=enabled)
+    visible = goals_mod.list_goals(
+        paths["goals_dir"], scope=scope if enabled else None,
+        enabled=enabled)
+    if enabled:
+        total_all = len(goals_mod.list_goals(paths["goals_dir"],
+                                             enabled=False))
+        hidden = total_all - len(visible)
+        if hidden:
+            log_mod.audit(paths["log_file"], "org.query_filtered",
+                          resource="goals", hidden=hidden,
+                          org=scope["org"], team=scope["team"])
     print(f"目标队列：共 {summary['total']} 个 "
           f"（active {summary['active']} / done {summary['done']} / "
           f"partial {summary['partial']} / blocked {summary['blocked']}）")
-    for goal in goals_mod.list_goals(paths["goals_dir"]):
+    for goal in visible:
         print(f"  {goal['id']}  [{goal.get('status', 'active')}]  "
               f"{goal.get('priority', 'P2')}  {goal['title']}")
     return 0
@@ -281,13 +333,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--no-auto-decompose", action="store_true",
                        help="关闭自动分解（P3 放开前的保守开关）")
     p_add.add_argument("--body", default="", help="目标正文（描述与验收口径）")
+    p_add.add_argument("--org", default=None, help="租户 org（T-1074，默认 env/default）")
+    p_add.add_argument("--team", default=None, help="租户 team（T-1074，默认 env/default）")
     p_add.set_defaults(func=cmd_add)
 
     p_drafts = sub.add_parser("drafts", help="查看草稿队列")
+    p_drafts.add_argument("--org", default=None, help="租户 org（T-1074）")
+    p_drafts.add_argument("--team", default=None, help="租户 team（T-1074）")
     p_drafts.set_defaults(func=cmd_drafts)
 
     p_status = sub.add_parser("status", help="目标队列总览 / 查单个目标")
     p_status.add_argument("--goal", default=None, help="目标 id（如 G-0001）")
+    p_status.add_argument("--org", default=None, help="租户 org（T-1074）")
+    p_status.add_argument("--team", default=None, help="租户 team（T-1074）")
     p_status.set_defaults(func=cmd_status)
 
     p_approval = sub.add_parser(

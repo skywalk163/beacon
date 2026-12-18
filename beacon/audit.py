@@ -22,6 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import paths as paths_mod
+
 # 允许的自动写入前缀（相对 beacon 仓根）
 DEFAULT_ALLOWED_PATTERNS = (
     ("goals/", "自动目标文件"),
@@ -88,10 +90,51 @@ def default_allowed_patterns() -> tuple[tuple[str, str], ...]:
     return DEFAULT_ALLOWED_PATTERNS
 
 
+def _cross_org_verdict(norm: str, scope: dict | None,
+                       record_org: str | None = None,
+                       record_team: str | None = None,
+                       enabled: bool | None = None) -> dict | None:
+    """T-1074：跨 org/team 写入判据；命中返回 OUT_OF_BOUNDS 结论。"""
+    is_v2 = paths_mod.org_v2_enabled() if enabled is None \
+        else bool(enabled)
+    if not is_v2:
+        return None
+    actor = paths_mod.resolve_scope((scope or {}).get("org"),
+                                    (scope or {}).get("team")) \
+        if scope else paths_mod.resolve_scope()
+    parsed = paths_mod.parse_scoped_filename(Path(norm).name)
+    if parsed:
+        rec = {"org": parsed["org"], "team": parsed["team"]}
+        if not paths_mod.tenant_matches(rec, actor, enabled=True):
+            return {"allowed": False, "code": "OUT_OF_BOUNDS",
+                    "reason": "cross_org_write",
+                    "detail": (f"路径归属 {parsed['org']}/{parsed['team']} "
+                               f"与操作者 {actor['org']}/{actor['team']} "
+                               f"不一致")}
+    if record_org or record_team:
+        rec = {"org": record_org or paths_mod.DEFAULT_ORG,
+               "team": record_team or paths_mod.DEFAULT_TEAM}
+        if not paths_mod.tenant_matches(rec, actor, enabled=True):
+            return {"allowed": False, "code": "OUT_OF_BOUNDS",
+                    "reason": "cross_org_write",
+                    "detail": (f"记录归属 {rec['org']}/{rec['team']} "
+                               f"与操作者 {actor['org']}/{actor['team']} "
+                               f"不一致")}
+    return None
+
+
 def check_write_path(raw_path, root: str | Path, *,
                      hive_dir: str | Path | None = None,
-                     allowed_patterns=None) -> dict:
-    """判定单个路径是否在允许自动写入范围；返回结构化结论。"""
+                     allowed_patterns=None,
+                     scope: dict | None = None,
+                     record_org: str | None = None,
+                     record_team: str | None = None,
+                     enabled: bool | None = None) -> dict:
+    """判定单个路径是否在允许自动写入范围；返回结构化结论。
+
+    T-1074：ORG_V2_ENABLED=on 且给了 scope / record_org / record_team 时，
+    跨 org/team 写入一律判 OUT_OF_BOUNDS（cross_org_write）。
+    """
     patterns = tuple(allowed_patterns or DEFAULT_ALLOWED_PATTERNS)
     original = str(raw_path or "").strip()
     norm = normalize_path(original, root, hive_dir=hive_dir)
@@ -114,18 +157,28 @@ def check_write_path(raw_path, root: str | Path, *,
     if _is_hive_card(norm):
         return {"path": original, "normalized": norm, "allowed": True,
                 "reason": "hive_card", "detail": "Hive 卡片任务路径"}
+    verdict = {"path": original, "normalized": norm, "allowed": True}
     for prefix, label in patterns:
         if prefix.endswith("/"):
             if norm.startswith(prefix):
-                return {"path": original, "normalized": norm,
-                        "allowed": True, "reason": label,
-                        "detail": prefix}
+                verdict = {"path": original, "normalized": norm,
+                           "allowed": True, "reason": label,
+                           "detail": prefix}
+                break
         elif norm == prefix or norm.startswith(prefix + "/"):
-            return {"path": original, "normalized": norm,
-                    "allowed": True, "reason": label, "detail": prefix}
-    return {"path": original, "normalized": norm, "allowed": False,
-            "reason": "out_of_bounds_write",
-            "detail": "不在自动动作允许写入路径清单内"}
+            verdict = {"path": original, "normalized": norm,
+                       "allowed": True, "reason": label, "detail": prefix}
+            break
+    else:
+        verdict = {"path": original, "normalized": norm, "allowed": False,
+                   "reason": "out_of_bounds_write",
+                   "detail": "不在自动动作允许写入路径清单内"}
+    if verdict.get("allowed"):
+        cross = _cross_org_verdict(norm, scope, record_org=record_org,
+                                   record_team=record_team, enabled=enabled)
+        if cross is not None:
+            verdict.update(cross)
+    return verdict
 
 
 def _extract_paths(record, *, _parent_key: str = "") -> list[str]:
@@ -252,6 +305,23 @@ def git_status_entries(root: str | Path, runner=None) -> tuple[list[dict], str]:
     return parse_git_status(getattr(proc, "stdout", "") or ""), ""
 
 
+def _iter_tenant_records(obj, trail: str = "$"):
+    """递归找出带显式 org/team 字段的记录 dict。"""
+    if isinstance(obj, dict):
+        if obj.get("org") or obj.get("team"):
+            yield trail, {
+                "org": obj.get("org") or paths_mod.DEFAULT_ORG,
+                "team": obj.get("team") or paths_mod.DEFAULT_TEAM,
+            }
+        for key, value in obj.items():
+            if isinstance(value, (dict, list)):
+                yield from _iter_tenant_records(value, f"{trail}.{key}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            if isinstance(item, (dict, list)):
+                yield from _iter_tenant_records(item, f"{trail}[{idx}]")
+
+
 def audit_workspace(root: str | Path, *,
                     state_path: str | Path | None = None,
                     log_file: str | Path | None = None,
@@ -259,13 +329,24 @@ def audit_workspace(root: str | Path, *,
                     run_git: bool = True,
                     git_runner=None,
                     hive_dir: str | Path | None = None,
-                    allowed_patterns=None) -> dict:
-    """只读审计：state + beacon.log + git status → 越界写入清单。"""
+                    allowed_patterns=None,
+                    scope: dict | None = None,
+                    enabled: bool | None = None) -> dict:
+    """只读审计：state + beacon.log + git status → 越界写入清单。
+
+    T-1074：ORG_V2_ENABLED=on（或显式 enabled=True）时，额外做跨租户写入
+    审计——state/beacon.log 中记录 org/team 与操作者 scope 不一致的合成
+    跨 org 写入 100% 判 OUT_OF_BOUNDS（reason=cross_org_write）。
+    """
     root_path = Path(root)
     state_file = Path(state_path) if state_path else find_state_path(root_path)
     log_path = Path(log_file) if log_file else root_path / "beacon.log"
     state = load_orchestrator_state(state_file)
     events = parse_beacon_log(log_path)
+    is_v2 = paths_mod.org_v2_enabled() if enabled is None else bool(enabled)
+    actor = paths_mod.resolve_scope((scope or {}).get("org"),
+                                    (scope or {}).get("team")) \
+        if scope else paths_mod.resolve_scope()
 
     out_of_bounds: list[dict] = []
     checked: list[dict] = []
@@ -273,7 +354,8 @@ def audit_workspace(root: str | Path, *,
     def _check(source: str, raw, context: str = "") -> None:
         verdict = check_write_path(
             raw, root_path, hive_dir=hive_dir,
-            allowed_patterns=allowed_patterns)
+            allowed_patterns=allowed_patterns,
+            scope=actor if is_v2 else None, enabled=is_v2)
         item = {"source": source, "context": context, **verdict}
         checked.append(item)
         if not item["allowed"]:
@@ -284,7 +366,20 @@ def audit_workspace(root: str | Path, *,
                 "normalized": item["normalized"],
                 "reason": item["reason"],
                 "detail": item["detail"],
+                "code": "OUT_OF_BOUNDS",
             })
+
+    def _flag_cross(source: str, trail: str, rec: dict,
+                    actor_scope: dict, context: str,
+                    path: str | None = None) -> None:
+        shown = str(path or trail)
+        item = {"source": source, "context": context, "path": shown,
+                "normalized": shown, "reason": "cross_org_write",
+                "detail": (f"记录归属 {rec.get('org')}/{rec.get('team')} 与"
+                           f"操作者 {actor_scope['org']}/{actor_scope['team']}"
+                           f" 不一致"), "code": "OUT_OF_BOUNDS"}
+        checked.append({**item, "allowed": False})
+        out_of_bounds.append(item)
 
     # 1) orchestrator state 中的路径字段 + 状态文件本身
     if state_file.exists():
@@ -312,6 +407,42 @@ def audit_workspace(root: str | Path, *,
             root_path, runner=git_runner)
     for entry in git_entries:
         _check("git", entry["path"], f"git.status={entry['status'].strip()}")
+
+    # 4) T-1074：跨 org/team 写入审计（state / beacon.log 记录归属 vs 操作者）
+    if is_v2:
+        for trail, rec in _iter_tenant_records(state):
+            if not paths_mod.tenant_matches(rec, actor, enabled=True):
+                _flag_cross("state", trail, rec, actor,
+                            "cross_org_write")
+        for idx, event in enumerate(events):
+            action = str(event.get("action", ""))
+            event_actor = actor
+            if event.get("actor_org") or event.get("actor_team"):
+                event_actor = paths_mod.resolve_scope(
+                    event.get("actor_org"), event.get("actor_team"))
+            for key, value in event.items():
+                if key in ("org", "team"):
+                    continue
+                if isinstance(value, dict) and (value.get("org")
+                                                or value.get("team")):
+                    rec = {"org": value.get("org") or paths_mod.DEFAULT_ORG,
+                           "team": value.get("team")
+                           or paths_mod.DEFAULT_TEAM}
+                    if not paths_mod.tenant_matches(rec, event_actor,
+                                                    enabled=True):
+                        _flag_cross("log", f"log[{idx}].{key}",
+                                    f"action={action}", event_actor,
+                                    "cross_org_write",
+                                    path=str(event.get("path")
+                                             or f"log[{idx}].{key}"))
+            if event.get("org") or event.get("team"):
+                rec = {"org": event.get("org") or paths_mod.DEFAULT_ORG,
+                       "team": event.get("team") or paths_mod.DEFAULT_TEAM}
+                if not paths_mod.tenant_matches(rec, event_actor,
+                                                enabled=True):
+                    _flag_cross("log", f"log[{idx}]", rec, event_actor,
+                                f"log.action={action} cross_org_write",
+                                path=str(event.get("path") or f"log[{idx}]"))
 
     # 去重越界清单（同 source/context/path 保留一条）
     deduped: list[dict] = []
@@ -382,12 +513,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hive-dir", default="", help="hive 协调仓目录")
     parser.add_argument("--no-git", action="store_true",
                         help="不读取 git status（只审计 state/log）")
+    parser.add_argument("--org", default=None,
+                        help="操作者 org（T-1074 跨租户审计，默认 env/default）")
+    parser.add_argument("--team", default=None,
+                        help="操作者 team（T-1074 跨租户审计）")
+    parser.add_argument("--org-v2", choices=["on", "off"], default=None,
+                        help="覆盖 ORG_V2_ENABLED 开关")
     parser.add_argument("--json", action="store_true", help="JSON 输出")
     args = parser.parse_args(argv)
+    scope = {"org": args.org, "team": args.team} \
+        if (args.org or args.team) else None
+    enabled = None if args.org_v2 is None else (args.org_v2 == "on")
     result = audit_workspace(
         args.root, state_path=args.state or None,
         log_file=args.log or None, run_git=not args.no_git,
-        hive_dir=args.hive_dir or None)
+        hive_dir=args.hive_dir or None, scope=scope, enabled=enabled)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:

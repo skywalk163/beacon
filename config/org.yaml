@@ -1,0 +1,60 @@
+# 灯台 Beacon · 组织/租户配置（V11 · T-1074 租户/团队隔离）
+# 说明：本文件是租户隔离的单一配置源；ORG_V2_ENABLED 环境变量优先于 gray 段。
+version: 1
+
+# 灰度开关：off（默认）= V10 老语义，全量不做隔离过滤；on = 按 org/team 隔离。
+gray:
+  org_v2_enabled: false
+  env: ORG_V2_ENABLED
+
+# 默认归属：老数据缺 org/team 时映射到 default/default，owner 值原样保留。
+defaults:
+  org: default
+  team: default
+
+# 组织/团队（T-1074 最小骨架；T-1075 扩展岗位/角色/成员与热加载）。
+orgs:
+  default:
+    name: 默认组织
+    teams:
+      - default
+      - teamA
+      - teamB
+
+# 迁移策略（老数据 → 带 org/team 的新记录）
+migration:
+  strategy: backfill_default_owner_preserved
+  legacy_org: default
+  legacy_team: default
+  owner_mapping: "owner 值原样保留；org=default / team=default"
+  kinds:
+    - goals
+    - drafts
+    - results
+    - reports
+  idempotent: true
+  dry_run_supported: true
+  preserve_fields:
+    - title
+    - body
+    - status
+    - result
+    - owner
+  steps:
+    - 先对 goals/drafts/results/reports 做逐字段快照（snapshot_record）
+    - 扫描缺 org/team 的记录，dry-run 输出将变更清单
+    - 回填 org=default、team=default（行级追加，正文/既有字段逐字节保留）
+    - 迁移后用 verify_migration_diff 比对，要求 title/body/status/result diff 为空
+    - 幂等：第二次迁移 changed=0
+  rollback:
+    switch: ORG_V2_ENABLED=off
+    artifact: reports/org_v2_rollback.json
+    steps:
+      - 设 ORG_V2_ENABLED=off 回到 V10 老语义（不过滤、不写 org/team 文件名）
+      - 重新执行 migrate_legacy_data（幂等，changed=0）
+      - 重新读写全部记录，逐字段 diff 为空
+      - 全量回归测试无新增失败
+
+# webhook 目标必须显式带 org/team 标签（无标签创建必拒并写审计）
+webhook_policy:
+  require_org_team: true

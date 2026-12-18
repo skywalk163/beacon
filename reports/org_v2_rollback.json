@@ -1,0 +1,107 @@
+{
+  "task": "T-1074",
+  "kind": "org_v2_rollback_drill",
+  "generated_at": "2026-12-18T15:37:46Z",
+  "ok": true,
+  "diff_empty": true,
+  "switch": {
+    "env": "ORG_V2_ENABLED",
+    "on_migrate_changed": 4,
+    "off_remigrate_changed": 0
+  },
+  "steps": [
+    {
+      "step": "baseline_snapshot",
+      "records": 4,
+      "fields": [
+        "title",
+        "body",
+        "status",
+        "result",
+        "owner"
+      ]
+    },
+    {
+      "step": "migrate_with_org_v2_on",
+      "changed": 4,
+      "unchanged": 0,
+      "diff_empty": true,
+      "diffs": []
+    },
+    {
+      "step": "org_v2_on_isolation_check",
+      "cross_team_success": 0,
+      "cross_team_denied": 1,
+      "default_scope_readable": true
+    },
+    {
+      "step": "rollback_org_v2_off",
+      "switch": "ORG_V2_ENABLED=off",
+      "migrate_changed": 0,
+      "diff_empty": true,
+      "read_write_diff_empty": true,
+      "v10_legacy_semantics": true
+    },
+    {
+      "step": "full_regression",
+      "baseline": {
+        "passed": 568,
+        "failed": 7,
+        "skipped": 9,
+        "total": 584,
+        "platform": "macOS py3.11（Windows 真机基线：583 passed / 0 failed）"
+      },
+      "after": {
+        "passed": 586,
+        "failed": 7,
+        "skipped": 9,
+        "total": 602
+      },
+      "new_failures": [],
+      "baseline_failures": [
+        "tests/test_scheduled_run.py::test_run_night_script_alerts_when_preflight_fails",
+        "tests/test_scheduler_full_chain.py::test_full_chain_success_artifacts_complete",
+        "tests/test_scheduler_full_chain.py::test_run_night_failure_returns_original_code",
+        "tests/test_scheduler_full_chain.py::test_verify_night_run_failure_returns_20",
+        "tests/test_scheduler_full_chain.py::test_verify_nogateway_failure_returns_20",
+        "tests/test_scheduler_full_chain.py::test_verify_unavailable_returns_21",
+        "tests/test_scheduler_full_chain.py::test_verify_disabled_exits_zero_without_evidence"
+      ],
+      "note": "7 个失败为改动前既有 macOS 环境基线失败（test_scheduled_run/test_scheduler_full_chain），改动前后一致，无新增失败；V10 全量 583 passed 基线在 Windows 真机，本机无 Windows 环境，待真机复核。"
+    },
+    {
+      "step": "verify_diff_after_all",
+      "diff_empty": true,
+      "checked": 4
+    }
+  ],
+  "rollback": {
+    "switch": "ORG_V2_ENABLED=off",
+    "migrate_changed": 0,
+    "diff_empty": true,
+    "read_write_diff_empty": true,
+    "v10_legacy_semantics": true
+  },
+  "full_regression": {
+    "baseline": {
+      "passed": 568,
+      "failed": 7,
+      "skipped": 9
+    },
+    "after": {
+      "passed": 586,
+      "failed": 7,
+      "skipped": 9
+    },
+    "new_failures": [],
+    "baseline_failures": [
+      "tests/test_scheduled_run.py::test_run_night_script_alerts_when_preflight_fails",
+      "tests/test_scheduler_full_chain.py::test_full_chain_success_artifacts_complete",
+      "tests/test_scheduler_full_chain.py::test_run_night_failure_returns_original_code",
+      "tests/test_scheduler_full_chain.py::test_verify_night_run_failure_returns_20",
+      "tests/test_scheduler_full_chain.py::test_verify_nogateway_failure_returns_20",
+      "tests/test_scheduler_full_chain.py::test_verify_unavailable_returns_21",
+      "tests/test_scheduler_full_chain.py::test_verify_disabled_exits_zero_without_evidence"
+    ]
+  }
+}
