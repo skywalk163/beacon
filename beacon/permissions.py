@@ -155,6 +155,16 @@ def matrix(model: dict | None = None) -> dict:
             for role in roles}
 
 
+def allowed_actions(actor, model: dict | None = None) -> list[str]:
+    """T-1081：返回 actor 对应角色允许的动作清单（与 matrix/can 同源）。
+
+    控制台身份页直接用本函数展示「我能做什么」，不另复制权限表。
+    """
+    model = model if isinstance(model, dict) else org_mod.load_org_config()
+    norm = _norm_actor(actor, model)
+    return list(matrix(model).get(norm["role"], []))
+
+
 def _audit_deny(log_file, actor: dict, action: str, resource: dict,
                 reason: str) -> dict | None:
     """越权拒绝统一写审计（敏感字段/URL 先擦除，log.audit 再兜底脱敏）。"""
