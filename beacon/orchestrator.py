@@ -204,6 +204,30 @@ def _guard_goal_close(goal_id: str, goals_dir: Path, *,
         audit=audit)
 
 
+def _collect_rejected_feedback(card_ids, *, results_dir, goals_dir, root_path,
+                               endpoint, token, poster, env,
+                               log_file) -> list[dict]:
+    """T-1112：看门狗判失败的卡 → 引用知识条目写 rejected 反馈（best-effort）。"""
+    out: list[dict] = []
+    for card_id in card_ids:
+        try:
+            result = closer_mod.read_result(results_dir, card_id)
+        except Exception:  # noqa: BLE001 —— 结果损坏按无引用处理
+            result = {}
+        goal_id = str((result or {}).get("goal_id", ""))
+        goal: dict = {}
+        if goal_id:
+            try:
+                goal = goals_mod.show_goal(goals_dir, goal_id)
+            except goals_mod.GoalError:
+                goal = {"id": goal_id}
+        out.append(closer_mod.feedback_for_card(
+            card_id, "rejected", root=root_path, result=result, goal=goal,
+            endpoint=endpoint, token=token, poster=poster, env=env,
+            log_file=log_file))
+    return out
+
+
 def _resolve_ledger_path(root: Path, config: dict,
                          env: dict | None = None) -> Path:
     """账本路径：配置 ledger_path（或 BEACON_LEDGER_PATH）优先，
@@ -397,6 +421,8 @@ def run_once(config: dict | None = None, *,
     state = _load_state(state_file)
     published_map: dict = state.setdefault("published", {})
     closed_list: list = state.setdefault("closed", [])
+    # T-1112：已写 rejected 反馈的卡（防同一失败卡多轮重复降权）
+    feedback_rejected: list = list(state.get("feedback_rejected") or [])
 
     errors: list[dict] = []
 
@@ -547,6 +573,32 @@ def run_once(config: dict | None = None, *,
                         f"{action.get('reason')}")
                 except Exception:  # noqa: BLE001
                     pass
+            # T-1112：看门狗判失败的卡 → 引用知识条目写 rejected 反馈
+            failed_cards = [str(a.get("card")) for a in
+                            watchdog_info.get("actions", [])
+                            if str(a.get("reason", "")).startswith(
+                                "verify_failed")]
+            failed_cards = [cid for cid in failed_cards
+                            if cid not in feedback_rejected]
+            if failed_cards:
+                try:
+                    watchdog_info["knowledge_feedback"] = \
+                        _collect_rejected_feedback(
+                            failed_cards, results_dir=results_dir,
+                            goals_dir=goals_dir, root_path=root_path,
+                            endpoint=lightmem_url, token=lightmem_token,
+                            poster=poster, env=env, log_file=log_file)
+                    for item in watchdog_info["knowledge_feedback"]:
+                        cid = str(item.get("card_id") or "")
+                        if item.get("applied") and cid not in feedback_rejected:
+                            feedback_rejected.append(cid)
+                except Exception as exc:  # noqa: BLE001 —— 反馈不中断夜跑
+                    watchdog_info["knowledge_feedback"] = []
+                    try:
+                        log_mod.audit(log_file, "knowledge.feedback_failed",
+                                      stage="watchdog", error=str(exc)[:200])
+                    except OSError:
+                        pass
     except Exception as exc:  # noqa: BLE001
         watchdog_info = {"actions": [], "summary": {
             "total": 0, "acted": 0, "by_reason": {}},
@@ -608,7 +660,8 @@ def run_once(config: dict | None = None, *,
             closed = closer_mod.collect_close(
                 results_dir, goals_dir, hive_dir=hive_dir, cards=allowed_cards,
                 endpoint=lightmem_url, token=lightmem_token,
-                poster=poster, runner=hive_runner, log_file=log_file)
+                poster=poster, runner=hive_runner, log_file=log_file,
+                knowledge_root=root_path)
             closer_info["closed"] = closed
             for item in closed:
                 card_id = item.get("card_id")
@@ -684,6 +737,8 @@ def run_once(config: dict | None = None, *,
     if not dry_run:
         state["published"] = published_map
         state["closed"] = closed_list
+        if feedback_rejected:
+            state["feedback_rejected"] = feedback_rejected
         state["updated_at"] = _now_iso()
         try:
             _save_state(state_file, state)

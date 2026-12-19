@@ -22,6 +22,10 @@ from . import reqtrace
 
 LIGHTMEM_DEFAULT = "http://192.168.0.88:18443"
 
+# T-1112：卡结果/知识引用记录里可声明的知识条目引用字段
+KNOWLEDGE_REF_KEYS = ("knowledge_refs", "knowledge_entry_ids",
+                      "knowledge_references", "knowledge_ids")
+
 # lightmem 真机 Memory schema 所需环境变量（T-0967：缺失明确报错，不静默用空值）
 LIGHTMEM_TENANT_ENV = "BEACON_LIGHTMEM_TENANT"
 LIGHTMEM_USER_ENV = "BEACON_LIGHTMEM_USER"
@@ -182,6 +186,148 @@ def close_card(card_id: str, hive_dir: str | Path,
 
 
 # ---------------------------------------------------------------------------
+# T-1112：知识反馈接线（收口 adopted / 失败 rejected）
+# ---------------------------------------------------------------------------
+
+def _ids_from_refs(value) -> list[str]:
+    """从显式引用字段取值：字符串 / id 列表 / [{id|entry_id}] 混排。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict):
+                eid = item.get("id") or item.get("entry_id")
+                if eid:
+                    out.append(str(eid))
+    return [str(item).strip() for item in out if str(item).strip()]
+
+
+def _shadow_records(root, shadow_path=None) -> list[dict]:
+    """读知识引用影子日志（缺失/损坏一律返回空表，不阻塞收口）。"""
+    try:
+        from . import knowledge_inject as kinj
+        path = kinj.shadow_log_path(root, shadow_path)
+        if not Path(path).is_file():
+            return []
+        return kinj.read_shadow_log(path)
+    except Exception:  # noqa: BLE001 —— 读取失败按无引用处理
+        return []
+
+
+def _shadow_matches(record: dict, card_id: str, goal_id: str,
+                    goal_title: str) -> bool:
+    """影子记录 ↔ 本卡对齐：显式卡号/目标号优先，其次目标文本前缀。"""
+    if card_id and card_id in (str(record.get("card_id") or ""),
+                               str(record.get("task_id") or "")):
+        return True
+    if goal_id and str(record.get("goal_id") or "") == goal_id:
+        return True
+    query = str(record.get("query") or "")
+    if goal_title and query.startswith(f"目标：{goal_title}"):
+        return True
+    return False
+
+
+def referenced_knowledge_ids(result: dict | None = None, *, card_id: str = "",
+                             goal: dict | None = None, root=None,
+                             shadow_path=None) -> list[str]:
+    """提取本卡引用的知识条目 id：卡结果显式引用 + 影子日志候选（去重保序）。"""
+    result = result if isinstance(result, dict) else {}
+    goal = goal if isinstance(goal, dict) else {}
+    goal_id = str(goal.get("id") or result.get("goal_id") or "")
+    goal_title = str(goal.get("title") or "")
+
+    ids: list[str] = []
+    for key in KNOWLEDGE_REF_KEYS:
+        ids += _ids_from_refs(result.get(key))
+    for record in _shadow_records(root, shadow_path):
+        if not isinstance(record, dict):
+            continue
+        if not _shadow_matches(record, card_id, goal_id, goal_title):
+            continue
+        candidates = record.get("candidates")
+        if isinstance(candidates, list):
+            ids += [str(c.get("id") or "") for c in candidates
+                    if isinstance(c, dict) and c.get("id")]
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for entry_id in ids:
+        if entry_id and entry_id not in seen:
+            seen.add(entry_id)
+            ordered.append(entry_id)
+    return ordered
+
+
+def feedback_for_card(card_id: str, status: str, *, root=None,
+                      result: dict | None = None, goal: dict | None = None,
+                      shadow_path=None, entries_path=None, queue_path=None,
+                      endpoint: str | None = None, token: str = "",
+                      poster=None, env: dict | None = None,
+                      tenant_id: str | None = None,
+                      user_id: str | None = None,
+                      log_file: str | Path = "beacon.log",
+                      audit: bool = True) -> dict:
+    """对本卡引用的知识条目写反馈（best-effort：失败只审计，不抛断收口）。
+
+    无引用 → 直接返回 ``skipped=True``（零副作用）。
+    """
+    ids = referenced_knowledge_ids(result, card_id=card_id, goal=goal,
+                                   root=root, shadow_path=shadow_path)
+    applied: list[str] = []
+    failed: list[dict] = []
+    if ids:
+        try:
+            from . import knowledge_feedback as kfb
+        except Exception as exc:  # noqa: BLE001 —— 模块不可用不阻塞收口
+            return {"card_id": card_id, "status": status, "entry_ids": ids,
+                    "applied": [], "failed": [{"error": str(exc)[:200]}],
+                    "skipped": False}
+        for entry_id in ids:
+            kwargs: dict = {"root": root}
+            if entries_path is not None:
+                kwargs["entries_path"] = entries_path
+            if queue_path is not None:
+                kwargs["queue_path"] = queue_path
+            if endpoint is not None:
+                kwargs["endpoint"] = endpoint
+            if token:
+                kwargs["token"] = token
+            if poster is not None:
+                kwargs["poster"] = poster
+            if env is not None:
+                kwargs["env"] = env
+            if tenant_id is not None:
+                kwargs["tenant_id"] = tenant_id
+            if user_id is not None:
+                kwargs["user_id"] = user_id
+            try:
+                kfb.apply_feedback(entry_id, status, **kwargs)
+                applied.append(entry_id)
+            except Exception as exc:  # noqa: BLE001 —— 单条失败不中断
+                failed.append({"entry_id": entry_id, "error": str(exc)[:200]})
+                if audit:
+                    try:
+                        log_mod.audit(log_file, "knowledge.feedback_failed",
+                                      card_id=card_id, entry_id=entry_id,
+                                      status=status, error=str(exc)[:200])
+                    except OSError:
+                        pass
+    if ids and audit:
+        try:
+            log_mod.audit(log_file, "knowledge.feedback", card_id=card_id,
+                          status=status, applied=applied,
+                          failed=len(failed))
+        except OSError:
+            pass
+    return {"card_id": card_id, "status": status, "entry_ids": ids,
+            "applied": applied, "failed": failed, "skipped": not ids}
+
+
+# ---------------------------------------------------------------------------
 # 收口全链路
 # ---------------------------------------------------------------------------
 
@@ -190,12 +336,17 @@ def collect_close(results_dir: str | Path, goals_dir: str | Path,
                    endpoint: str = LIGHTMEM_DEFAULT, token: str = "",
                    poster=_default_poster, runner=_default_runner,
                    log_file: str | Path = "beacon.log",
-                   env: dict | None = None) -> list[dict]:
+                   env: dict | None = None,
+                   knowledge_root: str | Path | None = None) -> list[dict]:
     """收口一批 landed 卡：close → 读结果 → lightmem 沉淀 → 更新目标状态。
 
     cards 缺省 = results/ 全部 landed 卡。返回每卡收口结果。
+    T-1112：lightmem 沉淀后对本卡引用的知识条目写 adopted 反馈（无引用零副作用，
+    反馈失败不中断收口）。knowledge_root 缺省取 results 的上级数据根。
     """
     cards = cards if cards is not None else list_landed(results_dir)
+    root = Path(knowledge_root) if knowledge_root is not None \
+        else Path(results_dir).resolve().parent
     closed: list[dict] = []
     for card_id in cards:
         result = read_result(results_dir, card_id)
@@ -258,11 +409,18 @@ def collect_close(results_dir: str | Path, goals_dir: str | Path,
                 encoding="utf-8")
         except OSError:
             pass  # 证据落盘失败不阻塞收口
+        # 4) 知识反馈（T-1112）：收口成功 → 本卡引用的知识条目 adopted；
+        #    无引用零副作用，反馈失败 best-effort 不中断收口。
+        feedback = feedback_for_card(
+            card_id, "adopted", root=root, result=result, goal=goal,
+            endpoint=endpoint, token=token, poster=poster, env=env,
+            log_file=log_file)
         log_mod.audit(log_file, "closer.close", card_id=card_id,
                       goal_id=goal_id, memory_id=memory_id)
         closed.append({
             "card_id": card_id, "goal_id": goal_id,
             "memory_id": memory_id,
             "closed": True,
+            "feedback": feedback,
         })
     return closed
