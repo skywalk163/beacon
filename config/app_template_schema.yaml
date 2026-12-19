@@ -1,0 +1,45 @@
+# 灯台 Beacon · V13 预设计 A-1' 应用模板 schema（T-1099）
+#
+# 只定义「契约」，不创建应用实体、不放开全员自造。
+# 合法模板必须含下列全部字段；缺字段 / 非法风险等级 / 权限越界一律被拒。
+# 校验器：beacon/app_contract.py::validate_template
+# 权限封顶：beacon/app_contract.py::can_create（与 permissions.can 同源）。
+
+schema_id: app_template
+version: 1
+
+# 必填字段（缺一即拒）
+required_fields:
+  - id
+  - title
+  - risk_level
+  - required_roles
+  - max_permissions
+  - budget_defaults
+  - workflow_ref
+  - depends_knowledge
+
+# 风险等级 → 允许的最大权限集上界。
+# max_permissions 必须是对应上界的子集，否则判「权限越界」。
+risk_levels:
+  low:
+    max_permissions: [add_goal, read, publish_draft]
+  medium:
+    max_permissions: [add_goal, read, publish_draft, dispatch]
+  high:
+    max_permissions: [add_goal, read, publish_draft, dispatch, approve, spend, export, land]
+  critical:
+    max_permissions: [add_goal, read, publish_draft, dispatch, approve, spend, export, land]
+
+# 必填角色：创建者岗位必须覆盖模板要求的角色（见 can_create）。
+valid_roles: [owner, lead, reviewer, member, viewer, finance]
+
+# 权限动作取自 org.VALID_ACTIONS，不自建权限表。
+valid_permissions: [add_goal, publish_draft, approve, dispatch, land, spend, export, read]
+
+# 预算默认值字段（字典，含 unit 与 limit 即可，具体预算由 budget 模块管）
+budget_defaults_fields: [unit, limit]
+
+# 引用约束
+workflow_ref_pattern: '^wf-[A-Za-z0-9_-]+$'
+knowledge_id_pattern: '^K-[A-Za-z0-9_-]+$'
