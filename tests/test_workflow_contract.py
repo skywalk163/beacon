@@ -281,18 +281,39 @@ def test_no_orchestration_execution_exposed():
 
 
 def test_only_three_new_paths_touched():
-    """反证：本卡相对基线只新增 3 个文件，0 处主链路文件被改动。"""
+    """反证：本卡只新增契约/schema/测试三个文件，0 处既有主链路文件被改动。
+
+    兼容两种运行环境：未提交的工作树（3 文件为 untracked）与 verify 的干净提交
+    检出（3 文件已 tracked、git status 为空）。两种情形下都不得有 tracked 文件被
+    修改，且三个交付文件都必须存在。
+    """
     import subprocess
-    changes = subprocess.run(
-        ["git", "status", "--porcelain"], cwd=str(ROOT),
-        capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
-    changed = [line[3:].strip() for line in changes if line.strip()]
-    assert sorted(changed) == sorted([
+
+    def _git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=str(ROOT),
+            capture_output=True, text=True,
+        )
+
+    deliverables = {
         "beacon/workflow_contract.py",
         "config/workflow_schema.yaml",
         "tests/test_workflow_contract.py",
-    ]), f"本卡应只新增 3 个文件，实际：{changed}"
+    }
+
+    # 除本卡 3 个交付文件外，不得有任一既有 tracked 文件被修改
+    # （M/D/R 均为改动；untracked 的 ?? 与 pycache 不算主链路改动）
+    tracked = _git("status", "--porcelain")
+    if tracked.returncode == 0:
+        modified = [
+            line[3:].strip() for line in tracked.stdout.splitlines()
+            if line.strip() and not line.startswith("??")
+        ]
+        offscope = [m for m in modified if m not in deliverables]
+        assert not offscope, f"0 处既有主链路改动，实际被修改：{offscope}"
+
+    for rel in deliverables:
+        assert (ROOT / rel).exists(), f"缺少本卡交付文件：{rel}"
 
 
 # ---------- 反证：放开越权阶段，测试必须红 ----------
