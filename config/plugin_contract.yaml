@@ -1,0 +1,41 @@
+# 灯台 Beacon · V13 预设计 A-4' 插件 SDK 契约（T-1101）
+#
+# 只定义「契约」，不加载、不执行第三方插件（V13 开卡受预算影子校准期约束）。
+# 合法 manifest 必须含下列全部字段；缺字段 / 非法版本 / 无权限声明一律被拒。
+# 校验器：beacon/plugin_contract.py::validate_plugin_manifest
+# 权限核验：beacon/plugin_contract.py::check_plugin_permissions（与 permissions.can 同源）。
+
+schema_id: plugin_contract
+version: 1
+
+# 必填字段（缺一即拒）。required_permissions 显式列为必填：无权限声明的插件必拒。
+required_fields:
+  - name
+  - version
+  - inputs
+  - outputs
+  - required_permissions
+  - budget_hint
+  - trust_level
+
+# 插件名 / 版本形态约束。
+name_pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$'
+version_pattern: '^\d+\.\d+\.\d+$'
+
+# 权限动作取自 org.VALID_ACTIONS，不自建权限表；权限声明必须全部合法。
+valid_permissions: [add_goal, publish_draft, approve, dispatch, land, spend, export, read]
+
+# 信任等级枚举。低信任等级的权限上界更窄（权限越界判据）。
+trust_levels:
+  community:
+    max_permissions: [read, add_goal, publish_draft]
+  partner:
+    max_permissions: [read, add_goal, publish_draft, dispatch, export]
+  trusted:
+    max_permissions: [add_goal, publish_draft, approve, dispatch, land, spend, export, read]
+
+# 预算声明字段（budget_hint 必须是字典且含 unit 与 limit）。
+budget_hint_fields: [unit, limit]
+
+# 输入/输出声明元素形态（参数名）。
+io_name_pattern: '^[A-Za-z_][A-Za-z0-9_]{0,63}$'
