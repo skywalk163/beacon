@@ -30,6 +30,8 @@ from . import org as org_mod
 from . import permissions as perm_mod
 
 DEFAULT_SNAPSHOT_REL = Path("reports") / "compliance_snapshot.json"
+# T-1111：CLI 未显式 --actor 时从该环境变量取查看主体
+COMPLIANCE_ACTOR_ENV = "BEACON_ACTOR"
 APPROVAL_CHAIN_REL = Path("reports") / "approval_chain.jsonl"
 BUDGET_SHADOW_REL = Path("reports") / "budget_shadow.jsonl"
 LEDGER_REL = Path("ledger.jsonl")
@@ -334,3 +336,106 @@ def collect_compliance(root: str | Path, actor, *,
         json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8")
     return snapshot
+
+
+# ---------------------------------------------------------------------------
+# 人读渲染（CLI 用；缺测字段显式 null，不当 0）
+# ---------------------------------------------------------------------------
+
+def _fmt(value) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return str(value)
+
+
+def format_compliance(snapshot: dict) -> str:
+    """六维合规视图的人读表格；缺测维度/字段一律显示 null。"""
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    actor = snapshot.get("actor") or {}
+    dims = snapshot.get("dimensions") or {}
+    lines = [
+        f"合规快照 {_fmt(snapshot.get('generated_at'))}  "
+        f"actor={_fmt(actor.get('id'))}"
+        f"（{_fmt(actor.get('org'))}/{_fmt(actor.get('team'))}，"
+        f"{_fmt(actor.get('role'))}）",
+    ]
+
+    dr = dims.get("data_residency") or {}
+    classes = dr.get("classes")
+    lines += [
+        "",
+        "== 数据边界 ==",
+        f"  可用：{_fmt(dr.get('available'))}  有效：{_fmt(dr.get('valid'))}",
+        f"  分级：{_fmt(len(classes) if isinstance(classes, dict) else None)}  "
+        f"出网白名单：{_fmt(dr.get('whitelist_count'))}",
+    ]
+
+    pm = dims.get("permission_matrix") or {}
+    matrix = pm.get("matrix")
+    lines += [
+        "",
+        "== 权限矩阵 ==",
+        f"  可用：{_fmt(pm.get('available'))}  有效：{_fmt(pm.get('valid'))}",
+        f"  角色：{_fmt(len(matrix) if isinstance(matrix, dict) else None)}  "
+        f"{_fmt(matrix)}",
+    ]
+
+    cost = dims.get("cost") or {}
+    shadow = cost.get("shadow_log") or {}
+    ledger = cost.get("ledger") or {}
+    budget = cost.get("budget_config") or {}
+    lines += [
+        "",
+        "== 成本水位 ==",
+        f"  可用：{_fmt(cost.get('available'))}",
+        f"  影子日志：条目 {_fmt(shadow.get('entries'))} / "
+        f"tokens {_fmt(shadow.get('tokens_total'))} / "
+        f"超限 {_fmt(shadow.get('over_limit_count'))} / "
+        f"预警 {_fmt(shadow.get('warning_count'))}",
+        f"  账本：条目 {_fmt(ledger.get('entries'))} / "
+        f"usage {_fmt(ledger.get('usage_entries'))} / "
+        f"tokens {_fmt(ledger.get('tokens_total'))}",
+        f"  预算配置：可用 {_fmt(budget.get('available'))} / "
+        f"有效 {_fmt(budget.get('valid'))} / "
+        f"强制 {_fmt(budget.get('enforce'))} / "
+        f"阈值 {_fmt(budget.get('alert_threshold'))}",
+    ]
+
+    chain = dims.get("approval_chain") or {}
+    lines += [
+        "",
+        "== 审批链 ==",
+        f"  可用：{_fmt(chain.get('available'))}  "
+        f"校验：{_fmt(chain.get('ok'))}  断点：{_fmt(chain.get('broken_at'))}  "
+        f"原因：{_fmt(chain.get('reason'))}",
+        f"  记录：{_fmt(chain.get('count'))}（本 scope "
+        f"{_fmt(chain.get('scoped_count'))}）",
+    ]
+
+    alerts = dims.get("alerts") or {}
+    lines += [
+        "",
+        "== 告警 ==",
+        f"  可用：{_fmt(alerts.get('available'))}  "
+        f"条数：{_fmt(alerts.get('count'))}  "
+        f"分级：{_fmt(alerts.get('by_level'))}",
+        f"  最近：{_fmt(alerts.get('latest_ts'))}",
+    ]
+
+    cb = dims.get("circuit_breaker") or {}
+    lines += [
+        "",
+        "== 熔断 ==",
+        f"  可用：{_fmt(cb.get('available'))}  打开：{_fmt(cb.get('open'))}  "
+        f"自动模式：{_fmt(cb.get('auto_mode'))}",
+        f"  连续失败：{_fmt(cb.get('consecutive_failures'))} / "
+        f"累计：{_fmt(cb.get('failures_total'))} / "
+        f"告警：{_fmt(cb.get('alerts'))}",
+        f"  触发：{_fmt(cb.get('tripped_at'))}  "
+        f"原因：{_fmt(cb.get('trip_reason'))}",
+    ]
+    return "\n".join(lines)
