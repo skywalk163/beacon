@@ -13,7 +13,7 @@ import json
 import sys
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,8 +23,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from beacon import dashboard_bridge as db  # noqa: E402
 
-TZ = timezone(timedelta(hours=8))
-NOW = datetime(2026, 12, 18, 6, 0, 0, tzinfo=TZ)
+def _today_label() -> str:
+    """当天日期标签，与 dashboard_bridge._day_label() 同口径。"""
+    return datetime.now().astimezone().strftime("%Y-%m-%d")
+
+
+def _night_dir(reports_dir: Path) -> Path:
+    """今日夜跑目录（动态当天日期，避免测试与运行日期耦合）。"""
+    return reports_dir / f"night-{_today_label()}"
+
+
+NOW = datetime.now().astimezone().replace(hour=6, minute=0, second=0,
+                                          microsecond=0)
 
 
 def _summary_payload() -> dict:
@@ -201,7 +211,7 @@ def _write_json(path: Path, data: dict) -> None:
 
 def _prepare_root(tmp_path: Path, *, running: bool = True) -> Path:
     root = tmp_path / "data"
-    night = root / "reports" / "night-2026-12-18"
+    night = _night_dir(root / "reports")
     night.mkdir(parents=True, exist_ok=True)
     if running:
         _write_json(night / "preflight.json", {"ok": True})
@@ -313,8 +323,8 @@ def test_beacon_state_reads_orchestrator_circuit_and_night_progress(monkeypatch)
         state = db.beacon_state_from_files(root, now=NOW)
         assert state["source"] == "beacon"
         assert state["phase"] == "running"
-        assert state["night"]["date"] == "2026-12-18"
-        assert state["night"]["dir"] == "night-2026-12-18"
+        assert state["night"]["date"] == _today_label()
+        assert state["night"]["dir"] == f"night-{_today_label()}"
         assert state["night"]["preflight_ok"] is True
         assert state["progress"]["phase"] == "running"
         assert state["orchestrator"]["published"] == 3
@@ -337,7 +347,7 @@ def test_beacon_state_reads_orchestrator_circuit_and_night_progress(monkeypatch)
         assert "/Users/skywalk" not in dumped
 
         # 夜跑完成：run_night.json + verify_nogateway.json 落盘 → done + 进度统计
-        night = root / "reports" / "night-2026-12-18"
+        night = _night_dir(root / "reports")
         _write_json(night / "run_night.json", {
             "ok": True, "stop_reason": "goals_done", "iterations": 3,
             "stats": {"claimed": 5, "done": 4, "failed": 1},
@@ -475,7 +485,7 @@ def test_end_to_end_night_run_running_to_done_in_dashboard_sse_frames(tmp_path):
         assert relay_summary1["beacon"]["phase"] == "running"
 
         # 3) 夜跑结束：写今日夜跑产物 → done
-        night = reports_dir / "night-2026-12-18"
+        night = _night_dir(reports_dir)
         _write_json(night / "run_night.json", {
             "ok": True, "stop_reason": "goals_done", "iterations": 3,
             "stats": {"claimed": 5, "done": 5, "failed": 0},
