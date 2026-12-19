@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from . import alert as alert_mod
 from . import approval as approval_mod
 from . import circuit_breaker as cb_mod
+from . import compliance as compliance_mod
 from . import config as cfg_mod
 from . import credential as credential_mod
 from . import goals as goals_mod
@@ -319,6 +321,21 @@ def cmd_run_night(args: argparse.Namespace, config: dict) -> int:
     return 0 if result.get("ok") else 1
 
 
+def cmd_compliance(args: argparse.Namespace, config: dict) -> int:
+    """beacon compliance：六维合规视图（只读，快照复用 T-1098 数据层）。"""
+    root = Path(args.root) if args.root \
+        else Path(__file__).resolve().parent.parent
+    actor = str(args.actor or os.environ.get(
+        compliance_mod.COMPLIANCE_ACTOR_ENV) or "").strip()
+    snapshot = compliance_mod.collect_compliance(root, actor or None)
+    if getattr(args, "json", False):
+        print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+    else:
+        print(compliance_mod.format_compliance(snapshot))
+        print(f"  快照：{root / compliance_mod.DEFAULT_SNAPSHOT_REL}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="beacon", description="灯台 Beacon · OPC 编排层 CLI")
@@ -421,6 +438,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run_night.add_argument("--root", default=None,
                              help="beacon 数据根目录（默认仓根）")
     p_run_night.set_defaults(func=cmd_run_night)
+
+    p_compliance = sub.add_parser(
+        "compliance", help="六维合规视图（只读；快照落 reports/）")
+    p_compliance.add_argument("--json", action="store_true",
+                              help="输出结构化 JSON（机读）")
+    p_compliance.add_argument("--actor", default="",
+                              help="查看主体（默认读 BEACON_ACTOR）")
+    p_compliance.add_argument("--root", default=None,
+                              help="beacon 数据根目录（默认仓根）")
+    p_compliance.set_defaults(func=cmd_compliance)
     return parser
 
 
