@@ -1,0 +1,25 @@
+{"ts": "2026-12-19T07:20:47Z", "action": "credential.deprecated", "entry": "load_into_environ", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:20:54Z", "action": "credential.deprecated", "entry": "load_into_environ", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:20:54Z", "action": "credential.deprecated", "entry": "load_into_environ", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:20:54Z", "action": "credential.deprecated", "entry": "load_into_environ", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:20:54Z", "action": "credential.deprecated", "entry": "load_into_environ", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:09Z", "action": "alert", "level": "critical", "title": "预算超限（影子模式）：goal=G-1", "message": "goal G-1 累计 1840 / 预算 100（1840%，本次 +1840），enforce=False", "local_ok": true, "local_error": "", "snapshot_count": 0, "idempotency_key": "***"}
+{"ts": "2026-12-19T07:21:09Z", "action": "alert", "level": "critical", "title": "预算超限（影子模式）：team=teamA", "message": "team teamA 累计 1840 / 预算 100（1840%，本次 +1840），enforce=False", "local_ok": true, "local_error": "", "snapshot_count": 0, "idempotency_key": "***"}
+{"ts": "2026-12-19T07:21:09Z", "action": "alert", "level": "critical", "title": "预算超限（影子模式）：agent=beacon", "message": "agent beacon 累计 1840 / 预算 100（1840%，本次 +1840），enforce=False", "local_ok": true, "local_error": "", "snapshot_count": 0, "idempotency_key": "***"}
+{"ts": "2026-12-19T07:21:10Z", "action": "alert", "level": "critical", "title": "预算超限（影子模式）：goal=G-G", "message": "goal G-G 累计 150 / 预算 100（150%，本次 +150），enforce=False", "local_ok": true, "local_error": "", "snapshot_count": 0, "idempotency_key": "***"}
+{"ts": "2026-12-19T07:21:10Z", "action": "alert", "level": "critical", "title": "预算超限（影子模式）：team=teamB", "message": "team teamB 累计 150 / 预算 100（150%，本次 +150），enforce=False", "local_ok": true, "local_error": "", "snapshot_count": 0, "idempotency_key": "***"}
+{"ts": "2026-12-19T07:21:10Z", "action": "alert", "level": "critical", "title": "预算超限（影子模式）：agent=beacon", "message": "agent beacon 累计 265 / 预算 100（265%，本次 +150），enforce=False", "local_ok": true, "local_error": "", "snapshot_count": 0, "idempotency_key": "***"}
+{"ts": "2026-12-19T07:21:29Z", "action": "report.daily_cost", "path": "/tmp/pytest-of-skywalk/pytest-2651/test_write_daily_with_cost_cre0/reports/daily.md", "cards": 1, "cost": 0.00614}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "resolve", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "require", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "require", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "mask_report", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "mask_report", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "resolve", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "resolve", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "load_into_environ", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "mask_report", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "mask_report", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "mask_report", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:21:29Z", "action": "credential.deprecated", "entry": "mask_report", "credential": "***", "reason": "no_actor_v10_compat"}
+{"ts": "2026-12-19T07:22:47Z", "action": "credential.deprecated", "entry": "mask_report", "credential": "***", "reason": "no_actor_v10_compat"}
