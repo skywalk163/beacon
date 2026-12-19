@@ -148,14 +148,60 @@ def _quality_rules(rules: dict | None = None, rules_path=None) -> dict:
     return qrules
 
 
+def _default_knowledge_root(repo_root=None) -> Path:
+    """知识库/影子日志根：BEACON_DATA_ROOT > 传入 repo_root > 代码仓根。"""
+    env_root = str(os.environ.get("BEACON_DATA_ROOT") or "").strip()
+    if env_root:
+        return Path(env_root)
+    return Path(repo_root) if repo_root else _repo_default_root()
+
+
+def apply_knowledge_injection(prompt: dict, goal_text: str, *,
+                              knowledge_root=None, repo_root=None,
+                              inject_env=None, inject_at=None,
+                              inject_log_path=None,
+                              misdecompose_rate=None) -> dict:
+    """V12/K-4 分解前知识注入钩子（影子开关默认 off）。
+
+    - off：只写影子日志 reports/knowledge_inject_shadow.jsonl，返回原 prompt
+      对象（不改任何 key/文本 → 与 V10 基线逐字节一致）；
+    - on：把候选知识参考块追加到 prompt["user"] 末尾（其余字段不动）。
+    """
+    try:
+        from . import knowledge_inject as kinj
+        root = knowledge_root if knowledge_root is not None \
+            else _default_knowledge_root(repo_root)
+        result = kinj.inject_for_decompose(
+            goal_text, root=root, env=inject_env, at=inject_at,
+            log_path=inject_log_path, misdecompose_rate=misdecompose_rate)
+    except Exception:  # noqa: BLE001 - 注入失败绝不阻塞分解（off 行为不变）
+        return prompt
+    # 双保险：只有显式 mode == "on" 才允许改 prompt；off 下即使误返回
+    # prompt_addition 也一律忽略。
+    if result.get("mode") != "on" or not result.get("prompt_addition"):
+        return prompt
+    injected = dict(prompt)
+    injected["user"] = str(prompt.get("user", "")) + "\n\n" + str(
+        result["prompt_addition"])
+    return injected
+
+
 def _quality_prompt_for(goal_text: str, context: dict | None = None, *,
                         rules_path=None, rules=None,
-                        repo_root=None) -> dict:
+                        repo_root=None, knowledge_root=None,
+                        inject_env=None, inject_at=None,
+                        inject_log_path=None,
+                        misdecompose_rate=None) -> dict:
     from . import auto_decompose as auto_dec
     rules = _quality_rules(rules, rules_path)
     root = Path(repo_root) if repo_root else _repo_default_root()
-    return auto_dec.build_quality_prompt(goal_text, context or {}, rules,
-                                         repo_root=root)
+    prompt = auto_dec.build_quality_prompt(goal_text, context or {}, rules,
+                                           repo_root=root)
+    return apply_knowledge_injection(
+        prompt, goal_text, knowledge_root=knowledge_root, repo_root=root,
+        inject_env=inject_env, inject_at=inject_at,
+        inject_log_path=inject_log_path,
+        misdecompose_rate=misdecompose_rate)
 
 
 def decompose_with_prompt(client, prompt: dict) -> str:
@@ -192,19 +238,35 @@ def decompose_with_prompt(client, prompt: dict) -> str:
 def decompose_with_quality_prompt(client, goal_text: str,
                                   context: dict | None = None,
                                   *, rules_path=None, rules=None,
-                                  repo_root=None) -> tuple[str, dict]:
+                                  repo_root=None, knowledge_root=None,
+                                  inject_env=None, inject_at=None,
+                                  inject_log_path=None,
+                                  misdecompose_rate=None) -> tuple[str, dict]:
     """用新质量 prompt（auto_decompose.build_quality_prompt）走真分解。
 
     返回 ``(计划 JSON 文本, prompt)``：
     - client 具备 create_session/chat（HarnessClient 形态）→ 用新 prompt 建会话
       并聊天，解析计划；失败时按原口径走 llm_client 网关兜底（若已配置）；
     - client 只有 decompose（旧 fake harness / 测试替身）→ 保持旧调用，向后兼容
-      （此时传入旧口径 goal_text，非 system/user）。
+      （此时传入旧口径 goal_text，非 system/user）；
+    - V12/K-4：分解前经 ``apply_knowledge_injection`` 钩子（默认影子 off：
+      prompt/上下文与 V10 逐字节一致，只写影子日志；on 才注入知识参考块）。
     """
-    prompt = _quality_prompt_for(goal_text, context, rules_path=rules_path,
-                                 rules=rules, repo_root=repo_root)
+    prompt = _quality_prompt_for(
+        goal_text, context, rules_path=rules_path, rules=rules,
+        repo_root=repo_root, knowledge_root=knowledge_root,
+        inject_env=inject_env, inject_at=inject_at,
+        inject_log_path=inject_log_path,
+        misdecompose_rate=misdecompose_rate)
     if not (hasattr(client, "create_session") and hasattr(client, "chat")):
-        return str(client.decompose(goal_text, context or {})), prompt
+        legacy_ctx = context or {}
+        user_text = str(prompt.get("user", ""))
+        marker = "【共脑知识参考"
+        if marker in user_text:
+            legacy_ctx = dict(legacy_ctx)
+            legacy_ctx["knowledge_injection"] = user_text[
+                user_text.index(marker):]
+        return str(client.decompose(goal_text, legacy_ctx)), prompt
     return decompose_with_prompt(client, prompt), prompt
 
 
@@ -539,7 +601,11 @@ def decompose(goal_id: str, goals_dir: str | Path,
               rules_path: str | Path | None = None,
               drafts_dir: str | Path = "drafts",
               log_file: str | Path = "beacon.log",
-              client=None, plan: list[dict] | None = None) -> list[dict]:
+              client=None, plan: list[dict] | None = None,
+              knowledge_root: str | Path | None = None,
+              inject_env: dict | None = None,
+              inject_at: str | None = None,
+              misdecompose_rate: float | None = None) -> list[dict]:
     """分解一个目标 → 草稿列表（并落盘）。
 
     plan 非 None 时跳过 harness（测试/离线口径）；否则用 client 产计划。
@@ -558,8 +624,23 @@ def decompose(goal_id: str, goals_dir: str | Path,
         if quality_enabled():
             content, prompt = decompose_with_quality_prompt(
                 client, goal_text, context, rules_path=rules_path,
-                rules=rules, repo_root=repo)
+                rules=rules, repo_root=repo, knowledge_root=knowledge_root,
+                inject_env=inject_env, inject_at=inject_at,
+                misdecompose_rate=misdecompose_rate)
         else:
+            try:
+                from . import knowledge_inject as kinj
+                hook = kinj.inject_for_decompose(
+                    goal_text,
+                    root=knowledge_root if knowledge_root is not None
+                    else _default_knowledge_root(repo),
+                    env=inject_env, at=inject_at,
+                    misdecompose_rate=misdecompose_rate)
+                if hook.get("mode") == "on" and hook.get("prompt_addition"):
+                    context = {**context,
+                               "knowledge_injection": hook["prompt_addition"]}
+            except Exception:  # noqa: BLE001 - 注入失败不阻塞分解
+                pass
             content = client.decompose(goal_text, context)
         try:
             plan = json.loads(content)
