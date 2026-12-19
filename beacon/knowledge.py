@@ -22,7 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
+from . import log as log_mod
 from . import paths as paths_mod
+from . import permissions as perm_mod
 
 CATEGORY_KEYS = ("sop", "retrospective", "failure_pattern", "best_practice",
                  "decision_record")
@@ -34,6 +36,9 @@ CATEGORY_LABELS = {
     "decision_record": "决策记录",
 }
 ENTRY_STATUSES = ("candidate", "review", "admitted", "rejected", "retired")
+VISIBILITIES = ("tenant", "project")
+DEFAULT_VISIBILITY = "tenant"
+SCOPES_REL = Path("knowledge") / "scopes"
 ORIGINS = ("manual_seed", "auto_extract")
 REQUIRED_ENTRY_FIELDS = ("id", "category", "title", "content", "source",
                          "evidence", "confidence", "applicability")
@@ -247,6 +252,9 @@ class KnowledgeEntry:
     ttl_days: int = DEFAULT_TTL_DAYS
     feedback_score: float = 0.0
     feedback_history: list = field(default_factory=list)
+    visibility: str = DEFAULT_VISIBILITY
+    project: str = ""
+    permission: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -268,6 +276,9 @@ class KnowledgeEntry:
             "ttl_days": self.ttl_days,
             "feedback_score": self.feedback_score,
             "feedback_history": list(self.feedback_history or []),
+            "visibility": self.visibility,
+            "project": self.project,
+            "permission": dict(self.permission or {}),
         }
 
     @classmethod
@@ -291,6 +302,15 @@ class KnowledgeEntry:
         except (TypeError, ValueError):
             feedback_score = 0.0
         history = data.get("feedback_history")
+        raw_permission = data.get("permission")
+        permission = dict(raw_permission) if isinstance(raw_permission, dict) \
+            else {}
+        owner = data.get("owner")
+        if owner not in (None, "") and not permission.get("owner"):
+            permission["owner"] = str(owner)
+        vis = str(data.get("visibility") or DEFAULT_VISIBILITY).strip().lower()
+        if vis not in VISIBILITIES:
+            vis = DEFAULT_VISIBILITY
         return cls(
             id=str(data.get("id", "") or ""),
             category=str(data.get("category", "") or ""),
@@ -310,6 +330,9 @@ class KnowledgeEntry:
             ttl_days=ttl_days,
             feedback_score=feedback_score,
             feedback_history=list(history) if isinstance(history, list) else [],
+            visibility=vis,
+            project=str(data.get("project", "") or ""),
+            permission=permission,
         )
 
 
@@ -353,6 +376,19 @@ def validate_entry(entry, taxonomy: dict | None = None) -> list[str]:
     origin = data.get("origin", "manual_seed")
     if origin not in ORIGINS:
         errors.append(f"bad_origin:{origin!r}")
+    # 双轨可见性：tenant（组织共享）/ project（项目私有）
+    vis = data.get("visibility", DEFAULT_VISIBILITY)
+    if vis in (None, ""):
+        vis = DEFAULT_VISIBILITY
+    if vis not in VISIBILITIES:
+        errors.append(f"bad_visibility:{vis!r}")
+    elif vis == "project":
+        project = data.get("project", "")
+        if _is_blank(project):
+            perm = data.get("permission")
+            if not (isinstance(perm, dict)
+                    and not _is_blank(perm.get("project"))):
+                errors.append("missing:project")
     return errors
 
 
@@ -421,8 +457,22 @@ def find_entries(entries: Iterable, *, query: str | None = None,
                  org: str | None = None,
                  team: str | None = None,
                  min_confidence: float | None = None,
-                 applicability: str | None = None) -> list[dict]:
-    """按条件查条目：类别/状态/org/team/最小置信度/适用范围/关键词。"""
+                 applicability: str | None = None,
+                 actor=None, project: str | None = None,
+                 audit_log: str | Path | None = None,
+                 permissions_config: str | Path | None = None) -> list[dict]:
+    """按条件查条目：类别/状态/org/team/最小置信度/适用范围/关键词。
+
+    传入 ``actor`` 时启用双轨可见性过滤（tenant 组织共享 / project 项目私有），
+    并复用 T-1074 scope 与 T-1076 ``permissions.can(actor, "read")``；
+    不传 ``actor`` 保持 V10 老语义（兼容旧调用）。
+    """
+    if actor is not None:
+        return filter_entries_for_actor(
+            entries, actor, query=query, category=category, status=status,
+            org=org, team=team, project=project,
+            min_confidence=min_confidence, applicability=applicability,
+            log_file=audit_log, config_path=permissions_config)
     terms = [t.lower() for t in str(query or "").split() if t.strip()]
     out: list[dict] = []
     for raw in entries or []:
@@ -458,6 +508,287 @@ def find_entries(entries: Iterable, *, query: str | None = None,
 
 
 find = find_entries
+
+
+# ---------------------------------------------------------------------------
+# 双轨可见性（V12 / K-6）：tenant 组织共享 + project 项目私有
+# ---------------------------------------------------------------------------
+
+def entry_visibility(entry) -> str:
+    """条目可见性轨：tenant（组织共享，默认）/ project（项目私有）。"""
+    data = _as_dict(entry)
+    vis = str(data.get("visibility") or DEFAULT_VISIBILITY).strip().lower()
+    return vis if vis in VISIBILITIES else DEFAULT_VISIBILITY
+
+
+def entry_scope(entry) -> dict:
+    """条目的归属 scope：org/team/project/visibility/owner。"""
+    data = _as_dict(entry)
+    org, team = paths_mod.record_org_team(data)
+    perm = data.get("permission")
+    perm = perm if isinstance(perm, dict) else {}
+    visibility = entry_visibility(data)
+    project = str(data.get("project") or perm.get("project") or "").strip()
+    if visibility == "project" and not project:
+        project = team
+    owner = str(perm.get("owner") or data.get("owner") or "").strip()
+    return {
+        "org": org,
+        "team": team,
+        "project": project if visibility == "project" else "",
+        "visibility": visibility,
+        "owner": owner,
+    }
+
+
+def _audit_scope_deny(log_file, actor: dict, resource: dict,
+                      reason: str) -> dict | None:
+    try:
+        return log_mod.audit(
+            log_file, perm_mod.AUDIT_ACTION_DENIED,
+            actor=actor, requested_action="read", resource=resource,
+            reason=reason)
+    except OSError:
+        return None
+
+
+def visible_to(entry, actor, *, log_file: str | Path | None = None,
+               config_path: str | Path | None = None,
+               model: dict | None = None,
+               audit: bool = True) -> dict:
+    """判定 actor 是否可读条目：visibility + permission.owner + org/team。
+
+    - tenant（组织共享）：同 org 成员 100% 可见（不看 team，仅需 read 权限）；
+    - project（项目私有）：同 org + 同 project（或 permission.owner）才可见；
+    - 跨 org / 跨项目 / 无 read 权限：0 放行且 100% 落 ``permission.denied`` 审计。
+    """
+    data = _as_dict(entry)
+    scope = entry_scope(data)
+    visibility = scope["visibility"]
+    audit_file = Path(log_file) if log_file is not None else Path("beacon.log")
+    if visibility == "tenant":
+        resource = {"org": scope["org"], "visibility": "tenant"}
+    else:
+        resource = {"org": scope["org"], "team": scope["team"],
+                    "project": scope["project"],
+                    "visibility": "project",
+                    "owner": scope["owner"]}
+    decision = perm_mod.can(
+        actor, "read", resource, model=model, log_file=audit_file,
+        audit=audit, config_path=config_path)
+    allow = bool(decision["allow"])
+    reason = str(decision["reason"])
+    audit_event = decision.get("audit_event")
+    norm_actor = decision.get("actor") or {}
+
+    if allow and visibility == "project":
+        raw_actor = actor if isinstance(actor, dict) else {}
+        owner = scope["owner"]
+        actor_id = str(norm_actor.get("id") or "")
+        is_owner = bool(owner) and actor_id == owner
+        actor_project = str(
+            raw_actor.get("project") or norm_actor.get("team")
+            or raw_actor.get("team") or "")
+        entry_project = scope["project"] or scope["team"]
+        if not is_owner and actor_project != entry_project:
+            allow = False
+            reason = f"project_mismatch:{actor_project}->{entry_project}"
+            if audit:
+                audit_event = _audit_scope_deny(
+                    audit_file, norm_actor, resource, reason)
+
+    return {
+        "allow": allow,
+        "decision": "allow" if allow else "deny",
+        "reason": reason,
+        "visibility": visibility,
+        "resource": resource,
+        "actor": norm_actor,
+        "scope": scope,
+        "audit_event": audit_event,
+    }
+
+
+def filter_entries_for_actor(entries: Iterable, actor, *,
+                             query: str | None = None,
+                             category: str | None = None,
+                             status: str | None = None,
+                             org: str | None = None,
+                             team: str | None = None,
+                             project: str | None = None,
+                             min_confidence: float | None = None,
+                             applicability: str | None = None,
+                             log_file: str | Path | None = None,
+                             config_path: str | Path | None = None,
+                             model: dict | None = None,
+                             audit: bool = True) -> list[dict]:
+    """检索按 actor scope 过滤：tenant 组织共享 + project 项目私有。
+
+    复用 T-1074 ``paths.query_records_for_scope()`` 做 org 级门禁，
+    复用 T-1076 ``permissions.can(actor, "read")`` 做角色 + org/team 判定，
+    越权拒绝 100% 落审计。A 项目私有知识在 B 项目查询中 0 次出现。
+    """
+    base = find_entries(
+        entries, query=query, category=category, status=status, org=org,
+        team=team, min_confidence=min_confidence,
+        applicability=applicability)
+    if actor is None:
+        return base
+    audit_file = Path(log_file) if log_file is not None else Path("beacon.log")
+    allowed: list[dict] = []
+    actor_org = None
+    for entry in base:
+        verdict = visible_to(entry, actor, log_file=audit_file,
+                             config_path=config_path, model=model,
+                             audit=audit)
+        if verdict["allow"]:
+            allowed.append(entry)
+            if actor_org is None:
+                actor_org = verdict["actor"].get("org") or paths_mod.DEFAULT_ORG
+    if not allowed:
+        return []
+    # 复用 T-1074 通用隔离查询（org 级门禁；tenant 为组织内全团队可见）
+    scoped = paths_mod.query_records_for_scope(
+        allowed, {"org": actor_org or paths_mod.DEFAULT_ORG, "team": "*"},
+        enabled=True)
+    if project is not None:
+        want = str(project)
+        scoped = [e for e in scoped
+                  if entry_visibility(e) == "tenant"
+                  or entry_scope(e)["project"] == want]
+    return scoped
+
+
+# 兼容别名
+query_for_actor = filter_entries_for_actor
+scoped_find = filter_entries_for_actor
+
+
+def scope_file_path(root: str | Path, visibility: str, org: str,
+                    project: str = "") -> Path:
+    """按 visibility 落不同 scope 文件：
+    tenant → knowledge/scopes/tenant-<org>.jsonl
+    project → knowledge/scopes/project-<org>-<project>.jsonl
+    """
+    base = Path(root) / SCOPES_REL
+    org_id = paths_mod.clean_tenant_id(org, paths_mod.DEFAULT_ORG)
+    if visibility == "project":
+        proj = paths_mod.clean_tenant_id(project, "default")
+        return base / f"project-{org_id}-{proj}.jsonl"
+    return base / f"tenant-{org_id}.jsonl"
+
+
+def stamp_entry_scope(entry, actor, *, visibility: str | None = None,
+                      project: str | None = None,
+                      owner: str | None = None,
+                      model: dict | None = None,
+                      config_path: str | Path | None = None) -> dict:
+    """写入前按 visibility 打标归属：org/team/project/permission.owner。"""
+    data = normalize_entry(entry)
+    vis = str(visibility or data.get("visibility") or DEFAULT_VISIBILITY) \
+        .strip().lower()
+    if vis not in VISIBILITIES:
+        raise KnowledgeError(f"非法 visibility：{vis!r}")
+    norm = perm_mod.can(actor, "read", None, model=model,
+                        log_file=Path("beacon.log"), audit=False,
+                        config_path=config_path)
+    if not norm.get("allow"):
+        raise KnowledgeError(f"actor 无写入归属权限：{norm.get('reason')}")
+    act = norm["actor"]
+    perm = dict(data.get("permission") or {})
+    if owner:
+        perm["owner"] = str(owner)
+    elif not perm.get("owner"):
+        raw_actor = actor if isinstance(actor, dict) else {}
+        perm["owner"] = str(raw_actor.get("id") or act.get("id") or "")
+    data["visibility"] = vis
+    data["org"] = act.get("org") or paths_mod.DEFAULT_ORG
+    data["team"] = act.get("team") or paths_mod.DEFAULT_TEAM
+    if vis == "project":
+        raw_actor = actor if isinstance(actor, dict) else {}
+        proj = str(project or data.get("project")
+                   or raw_actor.get("project") or act.get("team")
+                   or "").strip()
+        if not proj:
+            raise KnowledgeError("project 可见性条目必须带 project")
+        data["project"] = proj
+        perm["project"] = proj
+    else:
+        data["project"] = ""
+        perm.pop("project", None)
+    data["permission"] = perm
+    errors = validate_entry(data)
+    if errors:
+        raise KnowledgeError(f"条目校验失败：{', '.join(errors)}")
+    return data
+
+
+def write_scoped_entry(root: str | Path, entry, actor, *,
+                       visibility: str | None = None,
+                       project: str | None = None,
+                       owner: str | None = None,
+                       now: str | None = None,
+                       model: dict | None = None,
+                       config_path: str | Path | None = None) -> dict:
+    """按 visibility 把条目写入对应 scope 文件（同 id 更新）。"""
+    stamped = stamp_entry_scope(entry, actor, visibility=visibility,
+                                project=project, owner=owner, model=model,
+                                config_path=config_path)
+    scope = entry_scope(stamped)
+    target = scope_file_path(root, scope["visibility"], scope["org"],
+                             scope["project"])
+    rows = load_entries(target) if target.exists() else []
+    replaced = False
+    for idx, row in enumerate(rows):
+        if str(row.get("id") or "") == stamped["id"]:
+            rows[idx] = normalize_entry(stamped, now=now)
+            replaced = True
+            break
+    if not replaced:
+        rows.append(normalize_entry(stamped, now=now))
+    save_entries(target, rows)
+    return {"entry": normalize_entry(stamped, now=now),
+            "path": str(target), "scope": scope}
+
+
+def load_scoped_entries(root: str | Path, *, visibility: str | None = None,
+                        org: str | None = None,
+                        project: str | None = None) -> list[dict]:
+    """读取按 scope 落盘的知识条目（可按 visibility/org/project 过滤）。"""
+    base = Path(root) / SCOPES_REL
+    if not base.exists():
+        return []
+    out: list[dict] = []
+    for path in sorted(base.glob("*.jsonl")):
+        for row in load_entries(path):
+            sc = entry_scope(row)
+            if visibility and sc["visibility"] != visibility:
+                continue
+            if org and sc["org"] != paths_mod.clean_tenant_id(org):
+                continue
+            if project and sc["project"] != project:
+                continue
+            out.append(row)
+    return out
+
+
+def search_knowledge_scoped(root: str | Path, actor, *,
+                            query: str | None = None,
+                            category: str | None = None,
+                            status: str | None = None,
+                            project: str | None = None,
+                            log_file: str | Path | None = None,
+                            config_path: str | Path | None = None,
+                            model: dict | None = None,
+                            audit: bool = True) -> list[dict]:
+    """带 actor scope 的知识检索：scoped 存储 + 旧 JSONL 一并过滤。"""
+    legacy = Path(root) / "knowledge" / "knowledge_entries.jsonl"
+    entries = (load_entries(legacy) if legacy.exists() else []) + \
+        load_scoped_entries(root)
+    return filter_entries_for_actor(
+        entries, actor, query=query, category=category, status=status,
+        project=project, log_file=log_file or (Path(root) / "beacon.log"),
+        config_path=config_path, model=model, audit=audit)
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +868,9 @@ class KnowledgeStore:
 
     def find(self, **kwargs) -> list[dict]:
         return find_entries(self.entries, **kwargs)
+
+    def find_for_actor(self, actor, **kwargs) -> list[dict]:
+        return filter_entries_for_actor(self.entries, actor, **kwargs)
 
 
 # ---------------------------------------------------------------------------
