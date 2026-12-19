@@ -16,6 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import access_control as ac_mod
 from . import goals as goals_mod
 from . import log as log_mod
 from . import org as org_mod
@@ -108,9 +109,10 @@ def check_dispatch_agent(agent: str | None, draft: dict | None = None, *,
         "position": identity.get("position", ""),
         "role": identity.get("role", ""),
     }
-    decision = perm_mod.can(
-        actor, "dispatch", resource, model=org_model, log_file=log_file,
-        audit=audit)
+    # T-1110：派活主链路必须经过 access_control 闸门（与 permissions.can 同源，
+    # 决策 diff 为空）；绑定校验仍在上面，闸门不重复判定身份。
+    decision = ac_mod.guard_invoke_agent(
+        actor, resource, model=org_model, log_file=log_file, audit=audit)
     decision = dict(decision)
     decision["identity"] = identity
     if not decision.get("allow") and audit:

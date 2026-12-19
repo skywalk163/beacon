@@ -30,6 +30,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import access_control as ac_mod
 from . import auto_decompose as auto_dec_mod
 from . import circuit_breaker as cb_mod
 from . import closer as closer_mod
@@ -50,6 +51,9 @@ from . import watchdog as wd_mod
 IN_FLIGHT_STATES = ("assigned", "claimed", "in_progress", "doing", "running",
                     "submitted")
 P0_MIN_CARDS = 5
+
+# T-1110：目标无 owner 时的系统 actor（收口读目标闸门主体）
+SYSTEM_ACTOR = "beacon"
 
 
 class OrchestratorError(RuntimeError):
@@ -173,6 +177,31 @@ def _goal_has_drafts(drafts_dir: Path, goal_id: str) -> bool:
         if str(draft.get("goal_id", "")) == goal_id:
             return True
     return False
+
+
+def _goal_guard_resource(goal: dict, goal_id: str) -> dict:
+    """收口闸门资源：目标 id + 目标自带 org/team（缺失时只做 RBAC）。"""
+    resource = {"kind": "goal", "id": goal_id}
+    for key in ("org", "team"):
+        value = str((goal or {}).get(key) or "").strip()
+        if value:
+            resource[key] = value
+    return resource
+
+
+def _guard_goal_close(goal_id: str, goals_dir: Path, *,
+                      log_file, audit: bool = True) -> dict:
+    """收口前读目标闸门：actor 取目标 owner，无 owner 用系统 actor。"""
+    goal: dict = {}
+    if goal_id:
+        try:
+            goal = goals_mod.show_goal(goals_dir, goal_id)
+        except goals_mod.GoalError:
+            goal = {"id": goal_id}
+    actor = str(goal.get("owner") or "").strip() or SYSTEM_ACTOR
+    return ac_mod.guard_read_goal(
+        actor, _goal_guard_resource(goal, goal_id), log_file=log_file,
+        audit=audit)
 
 
 def _resolve_ledger_path(root: Path, config: dict,
@@ -526,15 +555,43 @@ def run_once(config: dict | None = None, *,
         _record_error("watchdog", exc)
 
     # -- 5) 收口（results → close → lightmem 沉淀 → 目标状态）------------
-    closer_info = {"planned": [], "closed": [], "errors": []}
+    closer_info = {"planned": [], "closed": [], "denied": [], "errors": []}
     try:
         landed = closer_mod.list_landed(results_dir)
     except Exception as exc:  # noqa: BLE001
         landed = []
         _record_error("closer.list", exc)
     new_cards = [cid for cid in landed if cid not in closed_list]
+    # T-1110：收口前逐个过读目标闸门；越权目标跳过收口，100% 落审计。
+    allowed_cards: list[str] = []
+    for card_id in new_cards:
+        try:
+            result = closer_mod.read_result(results_dir, card_id)
+            goal_id = str((result or {}).get("goal_id", ""))
+        except Exception:  # noqa: BLE001 —— 结果损坏交给 collect_close 原样报错
+            goal_id = ""
+        try:
+            decision = _guard_goal_close(
+                goal_id, goals_dir, log_file=log_file, audit=not dry_run)
+        except Exception as exc:  # noqa: BLE001 —— 闸门异常按拒绝处理，不中断收口
+            decision = {"allow": False,
+                        "reason": f"guard_error:{str(exc)[:160]}"}
+        if decision.get("allow"):
+            allowed_cards.append(card_id)
+            continue
+        closer_info["denied"].append({
+            "card_id": card_id, "goal_id": goal_id,
+            "reason": decision.get("reason", ""),
+        })
+        if not dry_run:
+            try:
+                log_mod.audit(log_file, "closer.denied", card_id=card_id,
+                              goal_id=goal_id,
+                              reason=decision.get("reason", ""))
+            except OSError:
+                pass
     if dry_run:
-        for card_id in new_cards:
+        for card_id in allowed_cards:
             try:
                 result = closer_mod.read_result(results_dir, card_id)
             except Exception:  # noqa: BLE001
@@ -543,13 +600,13 @@ def run_once(config: dict | None = None, *,
                 "card_id": card_id,
                 "goal_id": str((result or {}).get("goal_id", "")),
             })
-    elif new_cards and not circuit_breaker.allow_auto():
+    elif allowed_cards and not circuit_breaker.allow_auto():
         # 自动动作前查熔断：熔断打开时禁止收口（close / lightmem 沉淀）
-        closer_info["circuit_blocked"] = list(new_cards)
-    elif new_cards:
+        closer_info["circuit_blocked"] = list(allowed_cards)
+    elif allowed_cards:
         try:
             closed = closer_mod.collect_close(
-                results_dir, goals_dir, hive_dir=hive_dir, cards=new_cards,
+                results_dir, goals_dir, hive_dir=hive_dir, cards=allowed_cards,
                 endpoint=lightmem_url, token=lightmem_token,
                 poster=poster, runner=hive_runner, log_file=log_file)
             closer_info["closed"] = closed
