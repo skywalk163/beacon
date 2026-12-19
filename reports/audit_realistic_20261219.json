@@ -1,0 +1,44 @@
+[
+  {
+    "level": "INFO",
+    "area": "night",
+    "title": "夜跑产物含两阶段文件",
+    "detail": "run_night.json + run_night_resume.json 并存；已按 closed 数自动选对",
+    "evidence": ""
+  },
+  {
+    "level": "GAP",
+    "area": "wiring",
+    "title": "V14/S-2 岗位隔离闸门未接入主链路",
+    "detail": "模块存在但无人调用；期望调用方：dispatcher.py orchestrator.py cli.py",
+    "evidence": "beacon/access_control.py"
+  },
+  {
+    "level": "GAP",
+    "area": "wiring",
+    "title": "V14/S-5 合规驾驶舱未接入主链路",
+    "detail": "模块存在但无人调用；期望调用方：cli.py webui.py",
+    "evidence": "beacon/compliance.py"
+  },
+  {
+    "level": "GAP",
+    "area": "wiring",
+    "title": "V12/K-5 反馈闭环未接入主链路",
+    "detail": "模块存在但无人调用；期望调用方：knowledge_pipeline.py closer.py",
+    "evidence": "beacon/knowledge_feedback.py"
+  },
+  {
+    "level": "INFO",
+    "area": "wiring",
+    "title": "V12/K-3 质量门已接线",
+    "detail": "knowledge_feedback.py",
+    "evidence": ""
+  },
+  {
+    "level": "INFO",
+    "area": "shadow",
+    "title": "知识注入影子日志在增长",
+    "detail": "knowledge_inject_shadow.jsonl: 70 条",
+    "evidence": ""
+  }
+]
