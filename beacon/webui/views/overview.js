@@ -79,29 +79,29 @@
       });
   }
 
+  // 后端 /api/stream 回一帧快照后即关闭连接（一次性 SSE），浏览器 EventSource
+  // 会把它当成断线并无限重连。这里改用定时轮询 /api/overview：语义相同（实时刷新），
+  // 且与标准库单线程/多线程 HTTP 服务都兼容。
   function startStream(root, state) {
-    if (typeof window.EventSource === "undefined") {
-      setStreamStatus(root, "SSE 不可用（浏览器不支持）", "status-warn");
+    var api = (window.BeaconConsole && window.BeaconConsole.api) || null;
+    if (!api) {
+      setStreamStatus(root, "自动刷新不可用（API 未就绪）", "status-warn");
       return null;
     }
-    var source = new window.EventSource("/api/stream");
-    source.onmessage = function (event) {
-      var frame;
-      try {
-        frame = JSON.parse(event.data);
-      } catch (err) {
-        return;
-      }
-      if (!frame || !frame.summary) { return; }
-      var merged = Object.assign({}, state.overview || {}, frame.summary);
-      state.overview = merged;
-      bind(root, buildBindings(merged));
-      setStreamStatus(root, "SSE 实时更新", "status-ok");
+    var timer = null;
+    var refresh = function () {
+      api("/api/overview").then(function (payload) {
+        if (!payload || !payload.ok || !payload.overview) { return; }
+        state.overview = Object.assign({}, state.overview || {}, payload.overview);
+        bind(root, buildBindings(state.overview));
+        setStreamStatus(root, "实时刷新中", "status-ok");
+      }).catch(function () {
+        setStreamStatus(root, "刷新失败，稍后重试…", "status-warn");
+      });
     };
-    source.onerror = function () {
-      setStreamStatus(root, "SSE 断开，正在重连…", "status-warn");
-    };
-    return source;
+    timer = setInterval(refresh, 5000);
+    refresh();
+    return { close: function () { if (timer) { clearInterval(timer); } } };
   }
 
   function render(target, ctx) {
