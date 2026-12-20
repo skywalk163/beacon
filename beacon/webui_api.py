@@ -379,6 +379,81 @@ def build_api(app, method: str, route: str, query: dict, body, actor):
         return app._json(200, {"ok": True, "dry_run": True,
                                "drafts": items, "count": len(items)})
 
+    # -- 发布到 hive ---------------------------------------------------
+    if route == "/api/dispatch/publish":
+        if method != "POST":
+            return app._json(405, {"ok": False, "reason": "method_not_allowed"})
+        draft_id = str(body.get("draft_id") or "").strip()
+        agent = str(body.get("agent") or "").strip()
+        status, decision = app.require_access(
+            actor, "dispatch",
+            _resource(actor or {}, kind="dispatch", draft_id=draft_id,
+                      agent=agent))
+        if status != 200:
+            return deny(status, decision)
+        if not draft_id:
+            return app._json(400, {"ok": False, "reason": "missing_draft_id"})
+        drafts = dispatch_mod.load_approved_drafts(_root(app) / "drafts")
+        draft = next((d for d in drafts
+                      if str(d.get("id") or "") == draft_id), None)
+        if draft is None:
+            return app._json(404, {
+                "ok": False, "reason": "draft_not_found_or_not_approved"})
+        if not _in_scope(app, actor, draft):
+            log_mod.audit(app.log_file, "dispatch.denied",
+                          deny_reason="org_mismatch", draft_id=draft_id)
+            return app._json(403, {"ok": False, "reason": "org_mismatch"})
+        if not agent:
+            log_mod.audit(app.log_file, "dispatch.denied",
+                          deny_reason="agent_required", draft_id=draft_id)
+            return app._json(403, {"ok": False, "reason": "agent_required"})
+
+        hive_dir = _hive_dir(app)
+        if hive_dir is None:
+            return app._json(409, {"ok": False, "reason": "hive_dir_unset"})
+        try:
+            gate = dispatch_mod.check_dispatch_agent(
+                agent, draft, hive_dir=hive_dir, org_model=app.model(),
+                log_file=app.log_file, audit=True)
+        except dispatch_mod.DispatchError as exc:
+            return app._json(403, {"ok": False, "reason": str(exc)})
+        if not gate.get("allow"):
+            return app._json(403, {
+                "ok": False, "reason": gate.get("reason") or "agent_denied",
+                "decision": gate})
+
+        runner = getattr(app, "dispatch_runner", None)
+        try:
+            if runner is not None:
+                published = dispatch_mod.publish_card(
+                    draft, hive_dir, agent=agent, runner=runner,
+                    org_model=app.model(), log_file=app.log_file)
+            else:
+                published = dispatch_mod.publish_card(
+                    draft, hive_dir, agent=agent, org_model=app.model(),
+                    log_file=app.log_file)
+        except dispatch_mod.DispatchError as exc:
+            return app._json(502, {"ok": False, "reason": str(exc)})
+        state = str(published.get("status") or "")
+        if state == "denied":
+            return app._json(403, {"ok": False, "reason": published.get(
+                "reason") or "agent_denied"})
+        if state == "lost":
+            return app._json(409, {"ok": False, "reason": "lost",
+                                   "detail": published.get("detail")})
+        if state != "published":
+            return app._json(502, {"ok": False, "reason": state or "failed"})
+
+        card_id = published.get("id")
+        log_mod.audit(app.log_file, "dispatch.published",
+                      draft_id=draft_id, card_id=card_id, agent=agent,
+                      actor=str((actor or {}).get("id") or ""))
+        _append_chain(app, actor, "publish", "published", "console_publish",
+                      {"draft_id": draft_id, "agent": agent},
+                      {"card_id": card_id, "draft": _draft_view(draft)})
+        return app._json(200, {"ok": True, "card_id": card_id,
+                               "agent": agent, "status": "published"})
+
     # -- 卡片 ---------------------------------------------------------
     if route == "/api/cards":
         if method != "GET":
