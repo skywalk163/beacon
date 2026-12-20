@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>灯台控制台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header id="identity-bar" class="identity-bar">
+    <span class="brand">灯台 · 控制台</span>
+    <span class="identity-item">组织
+      <strong data-identity="org">-</strong>
+    </span>
+    <span class="identity-item">团队
+      <strong data-identity="team">-</strong>
+    </span>
+    <span class="identity-item">角色
+      <strong data-identity="role">-</strong>
+    </span>
+    <span class="identity-item">身份
+      <strong data-identity="actor">-</strong>
+    </span>
+    <form class="logout-form" method="post" action="/logout">
+      <button type="submit">退出登录</button>
+    </form>
+  </header>
+
+  <div class="layout">
+    <nav id="console-nav" class="console-nav" aria-label="控制台导航">
+      <a href="#overview" data-view="overview">总览驾驶舱</a>
+      <a href="#goals" data-view="goals">目标队列</a>
+      <a href="#approvals" data-view="approvals">草稿审批</a>
+      <a href="#dispatch" data-view="dispatch">派活中心</a>
+      <a href="#cards" data-view="cards">任务看板</a>
+      <a href="#knowledge" data-view="knowledge">知识库</a>
+      <a href="#nights" data-view="nights">夜跑记录</a>
+      <a href="#compliance" data-view="compliance">合规与成本</a>
+    </nav>
+
+    <main id="view-root" class="view-root" data-current-view="overview">
+      <p class="placeholder">正在加载控制台…</p>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

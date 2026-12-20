@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import html
 import json
+import mimetypes
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 from . import console_auth as auth_mod
 from . import org as org_mod
@@ -28,6 +30,20 @@ authorize = perm_mod.console_decision
 
 DEFAULT_LOG_FILE = auth_mod.DEFAULT_LOG_FILE
 SESSION_COOKIE = auth_mod.SESSION_COOKIE
+
+# 前端静态资源目录：beacon/webui/（与 webui.py 同级，不含 __init__.py）
+STATIC_DIR = Path(__file__).resolve().parent / "webui"
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".txt": "text/plain; charset=utf-8",
+}
 
 _LOGIN_HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>灯台控制台 · 登录</title></head>
@@ -104,7 +120,8 @@ class ConsoleApp:
                  org_model_path=None, sessions=None,
                  log_file: str = DEFAULT_LOG_FILE,
                  env: dict | None = None, environ: dict | None = None,
-                 backends=None):
+                 backends=None, root=None, hive_dir=None,
+                 static_dir=None, dispatch_runner=None):
         self.org_model = org_model
         self.org_model_path = org_model_path
         self.sessions = sessions if sessions is not None \
@@ -113,6 +130,14 @@ class ConsoleApp:
         self.env = env
         self.environ = environ
         self.backends = backends
+        # 控制台数据根目录（goals/drafts/reports/knowledge 所在仓根）
+        self.root = Path(root) if root is not None \
+            else Path(__file__).resolve().parent.parent
+        self.hive_dir = Path(hive_dir) if hive_dir is not None else None
+        self.static_dir = Path(static_dir) if static_dir is not None \
+            else STATIC_DIR
+        # 派活发布的可注入 runner（测试用；None 时用 dispatcher 默认实现）
+        self.dispatch_runner = dispatch_runner
 
     def model(self) -> dict:
         if isinstance(self.org_model, dict):
@@ -153,6 +178,42 @@ class ConsoleApp:
 
     # -- HTTP -------------------------------------------------------------
 
+    def resolve_static(self, rel_path: str):
+        """把 /static/<rel> 解析为真实文件；路径穿越/绝对路径/非文件一律 None。
+
+        防穿越三重保险：URL 解码后拒绝 ``..`` 段与空段、拒绝绝对路径、
+        解析后必须仍位于静态目录内（``Path.resolve`` 后再 ``relative_to``）。
+        """
+        raw = urllib.parse.unquote(str(rel_path or ""))
+        if not raw or "\x00" in raw or raw.startswith(("/", "\\")):
+            return None
+        normalized = raw.replace("\\", "/")
+        parts = [p for p in normalized.split("/") if p != ""]
+        if not parts or any(p in (".", "..") for p in parts):
+            return None
+        base = self.static_dir.resolve()
+        candidate = (base / Path(*parts)).resolve()
+        try:
+            candidate.relative_to(base)
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def serve_static(self, rel_path: str):
+        path = self.resolve_static(rel_path)
+        if path is None:
+            return self._html(404, "<!doctype html><meta charset=\"utf-8\">"
+                                   "<h1>404</h1>")
+        ctype = CONTENT_TYPES.get(path.suffix.lower()) \
+            or mimetypes.guess_type(path.name)[0] \
+            or "application/octet-stream"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return self._html(404, "<!doctype html><meta charset=\"utf-8\">"
+                                   "<h1>404</h1>")
+        return self._html(200, text, content_type=ctype)
+
     def _actor(self, headers: dict) -> dict | None:
         return auth_mod.current_actor(headers=headers,
                                       sessions=self.sessions)
@@ -192,6 +253,7 @@ class ConsoleApp:
                 return self._html(200, (
                     "<!doctype html><meta charset=\"utf-8\">"
                     "<h1>灯台控制台</h1>"
+                    "<p><a href=\"/console\">进入控制台</a></p>"
                     "<p><a href=\"/identity\">进入身份页</a></p>"))
             return self._html(200, (
                 "<!doctype html><meta charset=\"utf-8\">"
@@ -260,6 +322,30 @@ class ConsoleApp:
             resource = {k: v for k, v in query.items() if k != "action"}
             status, decision = self.require_access(actor, action, resource)
             return self._json(status, decision)
+
+        # 控制台外壳：未登录 302 到 /login；登录后按 read 权限放行
+        if route in ("/console", "/console/"):
+            actor = self._actor(hdrs)
+            if not actor:
+                return self._html(302, "", headers={"Location": "/login"})
+            resource = {"kind": "console"}
+            resource.update({"org": actor.get("org", ""),
+                             "team": actor.get("team", "")})
+            status, decision = self.require_access(actor, "read", resource)
+            if status != 200:
+                return self._html(403, (
+                    "<!doctype html><meta charset=\"utf-8\">"
+                    "<h1>403</h1><p>无权访问控制台</p>"
+                    "<p><a href=\"/login\">登录</a></p>"))
+            return self.serve_static("index.html")
+
+        # 静态资源：仅 GET，且只从 beacon/webui/ 读取（防穿越）
+        if route == "/static" or route.startswith("/static/"):
+            if method not in ("GET", "HEAD"):
+                return self._html(405, "<!doctype html><meta charset=\"utf-8\">"
+                                       "<h1>405</h1>")
+            rel = route[len("/static"):].lstrip("/")
+            return self.serve_static(rel)
 
         return self._html(404, "<!doctype html><meta charset=\"utf-8\">"
                                "<h1>404</h1>")
