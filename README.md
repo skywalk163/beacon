@@ -7,6 +7,16 @@
 
 **核心命题**：你不在的时候，公司是否还在运转？灯台用真机夜跑给出了答案——定时器自动触发、领 5 卡、完 5 张、零人工干预。
 
+## 发布信息 · 三远端公开仓库
+
+| 平台 | 仓库地址 | 说明 |
+|---|---|---|
+| GitHub | [skywalk163/beacon](https://github.com/skywalk163/beacon) | 公开主仓库，推荐从这里阅读与克隆 |
+| GitCode | [skywalk163/beacon](https://gitcode.com/skywalk163/beacon) | 国内镜像，公开 |
+| Gitea（内网） | [skywalk/beacon](http://192.168.1.5:3000/skywalk/beacon) | 开发主仓（内网可达时） |
+
+三个仓库同步同一份 `main`（当前基线：1031 passed / 1 skipped / 0 failed）。源码、文档、测试全部公开。
+
 ---
 
 ## 一、它解决什么问题
