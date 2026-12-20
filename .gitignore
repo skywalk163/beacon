@@ -1,0 +1,55 @@
+# 灯台 Beacon · Git 忽略规则
+# 目的：防止运行态产物、凭据、编译缓存进仓（公开前必须项）
+
+# Python 编译缓存（多次误提交的根因）
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 运行态产物（goals/drafts/results/reports/state 的业务数据由部署方维护）
+beacon.log
+alerts.jsonl
+state/
+results/
+drafts/
+evidence/
+reports/night-*/
+reports/budget_shadow.jsonl
+reports/knowledge_inject_shadow.jsonl
+reports/compliance_snapshot.json
+reports/daily.md
+reports/scheduler.log
+
+# 凭据与本地配置（绝不进仓）
+.env
+.env.*
+config/beacon.yaml
+config/*secret*
+*.key
+*.pem
+id_rsa*
+
+# 本地工作区
+.scratch/
+.tmp/
+.temp/
+.worktrees/
+_output/
+*.bak
+*.orig
+*.rej
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

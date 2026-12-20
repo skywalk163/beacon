@@ -1,4 +1,4 @@
-# 灯台 Beacon 运维 Runbook
+﻿# 灯台 Beacon 运维 Runbook
 
 > 面向值守人的操作手册：凭据装载 → 预检 5/5 → 审批 → 夜跑 → 告警 → 晨报。
 > 约定：所有 token/密钥只走环境变量，不进仓、不进日志、不进计划任务 XML。
@@ -52,7 +52,7 @@ python -m beacon.cli preflight
   [OK  ] lightmem     http://192.168.0.88:18443/health  HTTP 200 status=ok  token=已配置
   [OK  ] lightharness http://127.0.0.1:60270/health  HTTP 200 status=ok  token=已配置
   [OK  ] hiveteam     http://192.168.0.88:8787/api/status  HTTP 200
-  [OK  ] gitea        http://192.168.1.5:3000/api/v1/version  HTTP 200 version=...
+  [OK  ] gitea        http://<gitea-host>/api/v1/version  HTTP 200 version=...
 ```
 
 排查：
@@ -481,7 +481,7 @@ python -m pytest -q tests/test_unattended_gateway.py
 
 ### 6.5.1 真触发（Windows 值机）待办与已知缺口
 
-以下为 2026-12-18 开发机（macOS，doubao-mac）复验结论，**真触发尚未执行**：
+以下为 2026-12-18 开发机（macOS，<agent-host>）复验结论，**真触发尚未执行**：
 
 1. 值机执行 `Remove-Item Env:BEACON_HARNESS_TOKEN` →
    `Start-ScheduledTask -TaskName BeaconNightly`，等结束后核对

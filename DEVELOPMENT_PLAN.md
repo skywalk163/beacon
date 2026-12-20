@@ -1,7 +1,7 @@
-# 灯台 Beacon · 开发计划
+﻿# 灯台 Beacon · 开发计划
 
 > 依据：`OPC-Autopilot编排器方案.html`（评审稿 2026-12-16）
-> 项目：灯台 / Beacon，代码仓：`beacon`（`http://192.168.1.5:3000/skywalk/beacon`）
+> 项目：灯台 / Beacon，代码仓：`beacon`（`<gitea-host>/skywalk/beacon`）
 > 编排层定位：不写代码、不干活，只做五件事——收目标、拆任务、派卡片、看进度、收结果。
 > 灯台与 lightharness 的关系是「灯台与灯」，而非「两盏灯」。
 
@@ -53,7 +53,7 @@
 > V6：X-1 让 preflight 认网关兜底（lightharness 降级为非硬门禁）、X-2 配置落值守+定时器、
 > X-3 零 harness token 真触发复验。解完这个结，无人值守才真正成立。
 >
-> **V7 补缺（T-1038~T-1041）**：V6 的 X-3（doubao-mac，macOS）只交了合成测试，真触发没做，
+> **V7 补缺（T-1038~T-1041）**：V6 的 X-3（<agent-host>，macOS）只交了合成测试，真触发没做，
 > 且 summary 明确列出真触发前必须修的 3 个缺口：A) scheduler RunNow 的 credential.require 仍要求
 > harness_token，零 token 会被拦；B) llm_client 网关请求未写 reqtrace、verify_nogateway 不认合法
 > 8326 网关兜底；C) config.py 的 llm_*→env 映射缺失（X-2 越界未改）。Y-1/2/3 逐个补齐，
