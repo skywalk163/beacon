@@ -39,7 +39,59 @@
     </nav>
 
     <main id="view-root" class="view-root" data-current-view="overview">
-      <p class="placeholder">正在加载控制台…</p>
+      <section id="view-overview" class="view-overview" data-view="overview">
+        <h2>总览驾驶舱</h2>
+        <div class="dashboard-grid">
+          <article class="dash-card" data-block="night">
+            <h3>昨夜值守</h3>
+            <dl>
+              <dt>阶段</dt><dd data-field="night.phase">-</dd>
+              <dt>结果</dt><dd data-field="night.ok">-</dd>
+              <dt>领取</dt><dd data-field="night.claimed">-</dd>
+              <dt>完成</dt><dd data-field="night.done">-</dd>
+              <dt>失败</dt><dd data-field="night.failed">-</dd>
+            </dl>
+          </article>
+
+          <article class="dash-card" data-block="cards">
+            <h3>卡片流</h3>
+            <dl>
+              <dt>总数</dt><dd data-field="cards.total">-</dd>
+              <dt>运行中</dt><dd data-field="cards.running">-</dd>
+              <dt>已完成</dt><dd data-field="cards.done">-</dd>
+              <dt>失败</dt><dd data-field="cards.failed">-</dd>
+            </dl>
+          </article>
+
+          <article class="dash-card" data-block="cost">
+            <h3>成本水位</h3>
+            <dl>
+              <dt>累计 tokens</dt><dd data-field="cost.tokens_total">-</dd>
+              <dt>影子日志条数</dt><dd data-field="cost.shadow_entries">-</dd>
+              <dt>超限次数</dt><dd data-field="cost.over_limit">-</dd>
+            </dl>
+          </article>
+
+          <article class="dash-card" data-block="compliance">
+            <h3>合规状态</h3>
+            <dl>
+              <dt>审批链</dt><dd data-field="compliance.approval_ok">-</dd>
+              <dt>熔断</dt><dd data-field="compliance.circuit_open">-</dd>
+            </dl>
+          </article>
+
+          <article class="dash-card" data-block="shadow">
+            <h3>影子期进度</h3>
+            <dl>
+              <dt>自动模式</dt><dd data-field="shadow.auto_mode">-</dd>
+              <dt>夜跑阶段</dt><dd data-field="shadow.phase">-</dd>
+              <dt>影子日志</dt><dd data-field="shadow.entries">-</dd>
+            </dl>
+          </article>
+        </div>
+        <p class="stream-status" data-field="stream.status">-</p>
+      </section>
+      <div id="view-slot" class="view-slot" hidden></div>
     </main>
   </div>
 

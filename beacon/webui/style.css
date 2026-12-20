@@ -132,6 +132,48 @@ th { color: var(--text-dim); font-weight: 600; background: var(--panel-soft); }
 .status-warn { color: var(--warn); }
 .status-danger { color: var(--danger); }
 
+/* 总览驾驶舱 */
+.view-overview h2 { margin: 0 0 16px; }
+
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+.dash-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+
+.dash-card h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.dash-card dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 14px;
+}
+
+.dash-card dt { color: var(--text-dim); }
+.dash-card dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.stream-status {
+  margin-top: 14px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.view-slot { min-width: 0; }
+
 @media (max-width: 760px) {
   .layout { grid-template-columns: 1fr; }
   .console-nav {
