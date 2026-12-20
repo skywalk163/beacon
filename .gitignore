@@ -48,6 +48,10 @@ _output/
 *.orig
 *.rej
 
+# 发布工具（含内部路径，不公开）
+scripts/publish_github_api.py
+scripts/push_gitcode.ps1
+
 # 编辑器/系统
 .vscode/
 .idea/
