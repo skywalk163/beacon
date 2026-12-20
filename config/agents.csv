@@ -1,0 +1,30 @@
+# 灯台 Beacon 派活器 agent 能力表
+# 来源：hive/agents/*.json 实时同步（beacon/registry.py sync_snapshot）
+# 注意：本文件是快照，可用 python -m beacon.registry sync 重新对账/同步；不含任何 token
+name,host,mode,abilities,capabilities,repos
+teleagent-win,win10,manual,code; docs; verify; python; pytest,windows; gui; powershell; python,hive; beacon; light; lightharness; lightmem; lightplugin; lightprism
+deepseek-win,win10,manual,code; docs; verify,windows; gui; linux,hive; beacon; lightharness; light; lightmem; lightplugin; lightprism
+fb98-dsh,fb98,manual,code; docs; verify; python; pytest,freebsd; python; pytest,hive; beacon; light; lightharness; lighthive; lightplugin; lightprism; dsh-freebsd; hiveteam
+codearts-win,win10,manual,code; docs; verify,windows; gui; linux,hive; lightharness; light; lightmem; lightplugin; lightprism
+codearts-win11,win11,manual,code; docs; verify,windows; gui; linux,hive; light; lightmem
+deepseek-harness,fb98,manual,code; docs; verify; python; pytest,python; pytest,hive; lightharness
+doubao-mac,laiweilidemacbook-air.local,manual,code; docs; verify; python; pytest; bash,macos,hive; hiveteam; beacon
+doubao-win,win10,accept,code; docs; verify,,hiveteam
+doubao-win10,win10,manual,code; docs; verify,windows; gui; linux,hive; lightharness; light; lightmem; lightplugin; lightprism
+dumate-win,win10,manual,code; docs; verify,windows; gui; linux,hive; lightharness; light; lightmem; lightplugin; lightprism
+fb88-dsh,fb98,manual,code; ci; docs; verify; python; pytest,freebsd; python; compiler; pytest,hive; lightharness; light; lighthive; lightplugin; lightprism; dsh-freebsd
+fb88-verify,fb98,manual,,freebsd; python; pytest,hive; lightharness; light; lighthive; lightplugin; lightprism; dsh-freebsd
+lightharness-fb98,fb98,manual,code; docs; verify; python; pytest; node,freebsd; python; pytest; compiler; node,hive; light; lightharness; lighthive; lightmem; lightplugin; lightprism; hiveteam
+loomy,win10,accept,code; docs; verify,gui; windows; linux,hive; lightharness; light; lightmem; lightplugin; lightprism
+mac-trae,laiweilidemacbook-air.local,manual,code; docs; verify,macos; gui,hive
+raccoon,fb98,manual,,gui; chroot; linux,hive; lightharness; light; lighthive; lightplugin; lightprism; dsh-freebsd
+raccoon-fb98,fb98,manual,code; docs; verify; python; pytest,freebsd; python; pytest,hive; beacon; lightharness; light; lighthive; lightplugin; lightprism; dsh-freebsd
+raccoon-ic6,desktop-ic6rtq4,manual,code; docs; verify,windows; gui,hive; light; lighthive; lightmem; lightharness; lightprism
+raccoon-win,win10,manual,code; docs; verify,gui; windows; linux,hive; lightharness; light; lightmem; lightplugin; lightprism
+scnet-win,win10,manual,code; docs; verify,windows; gui; linux,hive; lightharness; light; lightmem; lightplugin; lightprism
+trae-mac,laiweilidemacbook-air.local,manual,code; docs; verify,macos; gui,hive; lightmem; light; lightharness
+trae-win,win10,accept,code; docs; verify,gui; windows; linux,hive; lightharness; light; lightmem; lightplugin; lightprism
+workbuddy,fb98,manual,docs; review; gui; verify,gui; chroot; linux,hive; lightharness; light; lighthive; lightplugin; lightprism; dsh-freebsd
+workbuddy-fb98,fb98,manual,docs; review; gui; verify,gui; chroot; linux,hive; lightharness; light; lighthive; lightplugin; lightprism; dsh-freebsd
+workbuddy-win11,desktop-ic6rtq4,manual,code; docs; verify,windows; gui,hive; light; lightharness; lighthive; lightmem; lightprism; hiveteam
+workbuddyai-win,win10,accept,code; docs; verify,windows; gui; linux,hive; lightharness; light; lightmem; lightplugin; lightprism; beacon

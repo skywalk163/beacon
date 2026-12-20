@@ -1,0 +1,57 @@
+# 灯台 Beacon · 知识产品分类法（V12 / K-1，配置不是代码）
+#
+# 5 类知识产品：SOP / 复盘 / 故障模式 / 最佳实践 / 决策记录
+# 每类定义：label（中文名）、description（判定口径）、keywords（抽取判定关键词）、
+#           confidence_threshold（入库置信度门槛）、required_fields（必填字段）。
+# 种子:自动配比默认 1:1（起步冷启动人工种子与自动抽取候选等量配给复核/入库预算）。
+
+version: 1
+name: beacon-knowledge-taxonomy
+
+ratios:
+  seed: 1
+  auto: 1
+
+cold_start:
+  auto_extract_to_review: true
+  auto_admit: false
+
+default_confidence_threshold: 0.6
+
+required_fields:
+  - source
+  - evidence
+  - confidence
+  - applicability
+
+categories:
+  sop:
+    label: SOP
+    description: 可照着执行的步骤、检查清单与运维流程
+    keywords: [步骤, 流程, 命令, 预检, 检查, runbook, 操作, 触发方式, 清单, 演练]
+    confidence_threshold: 0.6
+    required_fields: [source, evidence, confidence, applicability]
+  retrospective:
+    label: 复盘
+    description: 一次真实事件或迭代的事后总结：改前改后对比与教训
+    keywords: [复盘, 回放, 样本, 改前, 改后, 迭代, 对比, 教训, 真实碰撞, 误拆率]
+    confidence_threshold: 0.65
+    required_fields: [source, evidence, confidence, applicability]
+  failure_pattern:
+    label: 故障模式
+    description: 可复现的故障现象、根因与处置模式
+    keywords: [根因, 故障, 失败, 假红, 误报, 异常, 超时, 拒绝, 报错, 不一致]
+    confidence_threshold: 0.7
+    required_fields: [source, evidence, confidence, applicability]
+  best_practice:
+    label: 最佳实践
+    description: 跨场景推荐的工程做法、规范与验证方法
+    keywords: [最佳实践, 规范, 显式, 白名单, 只读, 脱敏, 反证, 可注入, 统一, 回归]
+    confidence_threshold: 0.65
+    required_fields: [source, evidence, confidence, applicability]
+  decision_record:
+    label: 决策记录
+    description: 有约束力的定位、边界、口径与架构决策
+    keywords: [决策, 定位, 口径, 默认拒绝, 作用域, 边界, 策略, 契约, 配置不是代码]
+    confidence_threshold: 0.7
+    required_fields: [source, evidence, confidence, applicability]

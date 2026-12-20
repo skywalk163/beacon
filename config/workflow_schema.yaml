@@ -1,0 +1,71 @@
+# 灯台 Beacon · V13 预设计 A-3' 工作流契约 workflow.yaml schema（T-1100）
+#
+# 只定义「编排产物格式 + 校验契约」，不接编排主链路、不执行任何阶段。
+# 校验器：beacon/workflow_contract.py::validate_workflow
+# 授权：beacon/workflow_contract.py::authorize_stages（逐阶段走 permissions.can 同源判定）
+# 规范化：beacon/workflow_contract.py::normalize_workflow（界面与 yaml 双向同步基础）
+
+schema_id: workflow
+version: 1
+
+# 七阶段固定顺序（收目标→分解→审批→派活→看门狗→收口→日报）
+stage_order: [goal, decompose, approve, dispatch, watchdog, close, report]
+
+# 合法权限动作取自 org.VALID_ACTIONS，不自建权限表。
+valid_actions: [add_goal, publish_draft, approve, dispatch, land, spend, export, read]
+
+# 每阶段：enabled（bool）+ 参数（dict）+ required_permission（单个动作）
+# 参数分两类：整数（min/max/timeout）与枚举（mode/strategy/target/channel）。
+stages:
+  goal:
+    enabled: true
+    required_permission: add_goal
+    params:
+      min: 1
+      max: 100
+      mode: manual
+  decompose:
+    enabled: true
+    required_permission: publish_draft
+    params:
+      max_paths: 12
+      strategy: balanced
+  approve:
+    enabled: true
+    required_permission: approve
+    params:
+      mode: human
+  dispatch:
+    enabled: true
+    required_permission: dispatch
+    params:
+      max_concurrency: 8
+      strategy: parallel
+  watchdog:
+    enabled: true
+    required_permission: read
+    params:
+      timeout: 3600
+      mode: alert
+  close:
+    enabled: true
+    required_permission: land
+    params:
+      strategy: merge
+  report:
+    enabled: true
+    required_permission: export
+    params:
+      channel: daily
+      mode: markdown
+
+# 参数枚举合法值（键为「阶段.参数」）
+enums:
+  goal.mode: [manual, auto]
+  decompose.strategy: [balanced, depth_first, breadth_first]
+  approve.mode: [human, auto]
+  dispatch.strategy: [parallel, serial]
+  watchdog.mode: [alert, block, ignore]
+  close.strategy: [merge, squash]
+  report.channel: [daily, weekly]
+  report.mode: [markdown, json]

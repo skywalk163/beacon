@@ -1,0 +1,70 @@
+# 灯台 Beacon · 审批分级表（配置不是代码，T-0945 落地，T-0952 升级为可演进配置）
+#
+# 低风险 = 文档 / 测试 / 薄封装替换 / verify 可自动判定 → auto_publish
+# 高风险 = 编译器核心 / main 分支改动 / 删数据 / 外发动作 → need_approval
+#
+# 命中规则按 high_risk_patterns 优先判定（先看高风险，再看低风险）。
+
+# 高风险关键词（草稿标题/正文/路径命中任一即高风险，必须人审）
+high_risk_patterns:
+  - 编译器核心
+  - main 分支
+  - 删数据
+  - 外发
+  - production
+  # T-1052 分级表校准：凭据/密钥/环境变量/令牌相关改动一律人审
+  - 凭据
+  - 密钥
+  - credential
+  - token
+  - secret
+  - .env
+
+# 低风险关键词（未命中高风险时，命中任一即低风险，自动发布）
+low_risk_patterns:
+  - docs
+  - 文档
+  - tests
+  - 测试
+  - 薄封装
+  - 示例
+
+# 低风险自动发布；其余一律人审（P3 放开：低风险且置信度达标的直发）
+auto_publish_when: low
+
+# 草稿硬校验：verify 必须非空；depends_on 必须无环
+verify_must_be_nonempty: true
+topology_must_be_acyclic: true
+
+# ---- P3（T-0952）：置信度门槛 + 误拆自愈阈值（可随样本演进调参）----
+#
+# 规则命中置信度：草稿 frontmatter 自带 confidence 优先，否则按风险档取默认
+low_risk_confidence: 0.9
+high_risk_confidence: 0.95
+# 自动发布门槛：低风险草稿 confidence >= 阈值才直发（跳过人审），否则回退人审
+confidence_threshold: 0.8
+# 误拆硬阈值（任一超限即判「粒度过大」，回退人审队列并告警）
+max_paths_per_draft: 12
+max_body_chars: 6000
+max_verify_commands: 3
+# ---- T-1052 分解质量：越界 paths 判定（质量回放/误拆自愈共用）----
+# path 必须是仓库相对路径且落在允许前缀内；保护路径命中即越界。
+allowed_path_prefixes:
+  - beacon/
+  - config/
+  - docs/
+  - scripts/
+  - tests/
+  - drafts/
+  - goals/
+  - reports/
+  - README.md
+protected_path_patterns:
+  - .git/
+  - .env
+  - secrets/
+  - id_rsa
+  - api-key
+  - credentials
+# 历史夜跑 prompt 约定每张卡新增独立 tests 文件：与已有 tests 文件重名视为越界
+require_new_test_files: true
