@@ -1,91 +1,127 @@
-# 鐏彴 Beacon
+# 灯台 Beacon
 
-> **鎶娿€岀洰鏍囥€嶈嚜鍔ㄧ炕璇戞垚銆屽崱鐗囨祦銆嶇殑 OPC 缂栨帓灞傘€?*
-> 鐏彴涓嶄骇鐢熷厜锛屽彧鍐冲畾鍏夋姇鍚戝摢鏉¤埅绾库€斺€斿畠涓庢墽琛屼綋 lightharness 鐨勫叧绯伙紝鏄€岀伅鍙颁笌鐏€嶃€?
-鐏彴鏄?OPC锛圤ne-Person Company锛夊簳搴х殑**缂栨帓灞備笌娌荤悊灞?*锛氫笉鍐欎唬鐮併€佷笉骞叉椿锛屽彧鍋氫簲浠朵簨鈥斺€?*鏀剁洰鏍囥€佹媶浠诲姟銆佹淳鍗＄墖銆佺湅杩涘害銆佹敹缁撴灉**銆傛墍鏈夋墽琛屼粛璧版棦鏈夐摼璺紙hive 娲炬椿 鈫?agent 骞叉椿 鈫?lightmem 娌夋穩 鈫?鐪嬫澘灞曠ず锛夛紝鐏彴鏄畠浠殑璋冨害澶ц剳銆?
-**鏍稿績鍛介**锛氫綘涓嶅湪鐨勬椂鍊欙紝鍏徃鏄惁杩樺湪杩愯浆锛熺伅鍙扮敤鐪熸満澶滆窇缁欏嚭浜嗙瓟妗堚€斺€斿畾鏃跺櫒鑷姩瑙﹀彂銆侀 5 鍗°€佸畬 5 寮犮€侀浂浜哄伐骞查銆?
-## 鍙戝竷淇℃伅 路 涓夎繙绔叕寮€浠撳簱
+> **把「目标」自动翻译成「卡片流」的 OPC 编排层。**
+> 灯台不产生光，只决定光投向哪条航线——它与执行体 lightharness 的关系，是「灯台与灯」。
 
-| 骞冲彴 | 浠撳簱鍦板潃 | 璇存槑 |
+灯台是 OPC（One-Person Company）底座的**编排层与治理层**：不写代码、不干活，只做五件事——**收目标、拆任务、派卡片、看进度、收结果**。所有执行仍走既有链路（hive 派活 → agent 干活 → lightmem 沉淀 → 看板展示），灯台是它们的调度大脑。
+
+**核心命题**：你不在的时候，公司是否还在运转？灯台用真机夜跑给出了答案——定时器自动触发、领 5 卡、完 5 张、零人工干预。
+
+## 发布信息 · 三远端公开仓库
+
+| 平台 | 仓库地址 | 说明 |
 |---|---|---|
-| GitHub | [skywalk163/beacon](https://github.com/skywalk163/beacon) | 鍏紑涓讳粨搴擄紝鎺ㄨ崘浠庤繖閲岄槄璇讳笌鍏嬮殕 |
-| GitCode | [skywalk163/beacon](https://gitcode.com/skywalk163/beacon) | 鍥藉唴闀滃儚锛屽叕寮€ |
-| Gitea锛堝唴缃戯級 | [skywalk/beacon](http://192.168.1.5:3000/skywalk/beacon) | 寮€鍙戜富浠擄紙鍐呯綉鍙揪鏃讹級 |
+| GitHub | [skywalk163/beacon](https://github.com/skywalk163/beacon) | 公开主仓库，推荐从这里阅读与克隆 |
+| GitCode | [skywalk163/beacon](https://gitcode.com/skywalk163/beacon) | 国内镜像，公开 |
+| Gitea（内网） | [skywalk/beacon](http://192.168.1.5:3000/skywalk/beacon) | 开发主仓（内网可达时） |
 
-涓変釜浠撳簱鍚屾鍚屼竴浠?`main`锛堝綋鍓嶅熀绾匡細1031 passed / 1 skipped / 0 failed锛夈€傛簮鐮併€佹枃妗ｃ€佹祴璇曞叏閮ㄥ叕寮€銆?
+三个仓库同步同一份 `main`（当前基线：1031 passed / 1 skipped / 0 failed）。源码、文档、测试全部公开。
+
 ---
 
-## 涓€銆佸畠瑙ｅ喅浠€涔堥棶棰?
-涓€浜哄叕鍙告垨灏忓洟闃熺敤 AI 骞叉椿鏃讹紝甯歌鍥板鏄細缁勪欢閮芥湁锛堜换鍔℃€荤嚎銆丄gent銆佽蹇嗐€佺湅鏉匡級锛屼絾**浜鸿倝褰撴€荤嚎**鈥斺€旀墜鍔ㄩ鍗°€佹墜鍔ㄦ矇娣€銆佹墜鍔ㄦ眹鎬汇€傜伅鍙版妸杩欐牴绾胯嚜鍔ㄥ寲锛?
+## 一、它解决什么问题
+
+一人公司或小团队用 AI 干活时，常见困境是：组件都有（任务总线、Agent、记忆、看板），但**人肉当总线**——手动领卡、手动沉淀、手动汇总。灯台把这根线自动化：
+
 ```
-涓€鍙ヨ瘽鐩爣 鈫?鐩爣闃熷垪 鈫?LLM 鍒嗚В 鈫?椋庨櫓鍒嗙骇瀹℃壒 鈫?娲炬椿 鈫?鐪嬮棬鐙楀€煎畧 鈫?鏀跺彛 鈫?鍏辫剳娌夋穩 鈫?鏅ㄩ棿鏃ユ姤
+一句话目标 → 目标队列 → LLM 分解 → 风险分级审批 → 派活 → 看门狗值守 → 收口 → 共脑沉淀 → 晨间日报
 ```
 
-鏁翠釜杩囩▼浜哄彧鍑虹幇鍦ㄤ袱澶勶細**楂橀闄╄崏绋垮鎵?*鍜?*鏅ㄦ姤闃呰**銆?
-## 浜屻€佽兘鍔涗竴瑙?
-| 鑳藉姏 | 璇存槑 |
+整个过程人只出现在两处：**高风险草稿审批**和**晨报阅读**。
+
+## 二、能力一览
+
+| 能力 | 说明 |
 |---|---|
-| 鐩爣闃熷垪 | 涓€涓洰鏍囦竴涓?Markdown 鏂囦欢锛坒rontmatter + 姝ｆ枃锛夛紝鏀寔 CLI / cron / webhook 涓夌鍏ュ彛 |
-| 鏅鸿兘鍒嗚В | 璇荤洰鏍?+ 浠撶姸鎬?+ lightmem 鍏辫剳锛屾媶鎴愩€屼竴涓?agent 涓€涓細璇濄€嶇矑搴︾殑鍗＄墖鑽夌 |
-| 椋庨櫓鍒嗙骇瀹℃壒 | 閰嶇疆椹卞姩锛堜笉鏄唬鐮侊級锛氫綆椋庨櫓鑷姩鍙戝竷锛岄珮椋庨櫓锛堢紪璇戝櫒鏍稿績/main/鍒犳暟鎹?澶栧彂/鍑嵁锛変汉瀹?|
-| 娲炬椿鍣?| 鎸?agent 鑳藉姏琛?+ 鎷撴墤鎺掑簭鍙戝竷鍒?hive锛宎gent 韬唤缁戝畾鏍￠獙锛屾棤缁戝畾鎷掑崟 |
-| 鐪嬮棬鐙?| 杞 hive 鐘舵€侊細瓒呮椂/闃诲/澶辫触/娌夐粯鍥涚被寮傚父鍊煎畧锛屽績璺?+ 绉熺害鍙屽垽鎹?|
-| 鏀跺彛鍣?| landed 鈫?璇荤粨鏋?鈫?lightmem 娌夋穩锛坴isibility=tenant锛夆啋 鏇存柊鐩爣鐘舵€?鈫?鐭ヨ瘑鍙嶉 |
-| 鍏辫剳鐭ヨ瘑搴?| 浜旂被鐭ヨ瘑浜у搧 + 鐢熷懡鍛ㄦ湡 + 璐ㄩ噺闂?+ 妫€绱㈠寮哄垎瑙?+ 鍙嶉闂幆 + 鍙岃建鍙鎬?|
-| 姹囨姤鍣?| 瀹炴椂鐘舵€佽蛋鐪嬫澘 SSE锛岄樁娈电粨鏋滆蛋鏅ㄩ棿鏃ユ姤锛堟枃浠?+ webhook 鍙岄€氶亾锛?|
-| 璐︽湰涓庢垚鏈?| 涓夌骇棰勭畻褰卞瓙锛堢洰鏍?鍥㈤槦/agent锛夛紝鎴愭湰褰掑睘鍒板崱锛屾櫒鎶ュ甫鎴愭湰鍒?|
-| 瀹夊叏娌荤悊 | 瀹℃壒鍝堝笇閾俱€佸矖浣嶆潈闄愮煩闃点€佺鎴烽殧绂汇€佸瘑閽ラ浂娉勬紡鎵弿銆佽秺鐣屽璁°€佺啍鏂揩鐓?|
+| 目标队列 | 一个目标一个 Markdown 文件（frontmatter + 正文），支持 CLI / cron / webhook 三种入口 |
+| 智能分解 | 读目标 + 仓状态 + lightmem 共脑，拆成「一个 agent 一个会话」粒度的卡片草稿 |
+| 风险分级审批 | 配置驱动（不是代码）：低风险自动发布，高风险（编译器核心/main/删数据/外发/凭据）人审 |
+| 派活器 | 按 agent 能力表 + 拓扑排序发布到 hive，agent 身份绑定校验，无绑定拒单 |
+| 看门狗 | 轮询 hive 状态：超时/阻塞/失败/沉默四类异常值守，心跳 + 租约双判据 |
+| 收口器 | landed → 读结果 → lightmem 沉淀（visibility=tenant）→ 更新目标状态 → 知识反馈 |
+| 共脑知识库 | 五类知识产品 + 生命周期 + 质量门 + 检索增强分解 + 反馈闭环 + 双轨可见性 |
+| 汇报器 | 实时状态走看板 SSE，阶段结果走晨间日报（文件 + webhook 双通道） |
+| 账本与成本 | 三级预算影子（目标/团队/agent），成本归属到卡，晨报带成本列 |
+| 安全治理 | 审批哈希链、岗位权限矩阵、租户隔离、密钥零泄漏扫描、越界审计、熔断快照 |
 
-## 涓夈€佸揩閫熷紑濮?
+## 三、快速开始
+
 ```bash
-# 1. 瀹夎锛圥ython 3.10+锛屾棤闇€澶栭儴鏈嶅姟鍗冲彲璺戦€氭渶灏忛棴鐜級
-pip install -r requirements.txt   # 鎴栨寜闇€瀹夎 pyyaml / pytest
+# 1. 安装（Python 3.10+，无需外部服务即可跑通最小闭环）
+pip install -r requirements.txt   # 或按需安装 pyyaml / pytest
 
-# 2. 鏂板涓€涓洰鏍?python -m beacon.cli add "璺戦€氱伅鍙版渶灏忛棴鐜? --priority P1 --owner skywalk
+# 2. 新增一个目标
+python -m beacon.cli add "跑通灯台最小闭环" --priority P1 --owner skywalk
 
-# 3. 鏌ョ湅鐩爣闃熷垪 / 鑽夌闃熷垪
+# 3. 查看目标队列 / 草稿队列
 python -m beacon.cli status
 python -m beacon.cli drafts
 
-# 4. 鍙婕旂粌锛堜笉鍐欎换浣曞閮ㄦ湇鍔★級
+# 4. 只读演练（不写任何外部服务）
 python -m beacon.cli run-once --dry-run
 
-# 5. 鐪熸湇鍔¤繛閫氭€ч妫€锛堝彧鎺笉鍐欙級
+# 5. 真服务连通性预检（只探不写）
 python -m beacon.cli preflight
 
-# 6. 璺戜竴娆＄湡瀹炵紪鎺掞紙闇€閰嶇疆 hive / lightharness / lightmem锛?python -m beacon.cli run-night
+# 6. 跑一次真实编排（需配置 hive / lightharness / lightmem）
+python -m beacon.cli run-night
 ```
 
-> 瀹屾暣瀹夎涓庨厤缃 [瀹夎鏂囨。](docs/installation.md)锛涚敓浜у€煎畧瑙?[runbook](docs/runbook.md)銆?
-## 鍥涖€佺洰褰曠粨鏋?
+> 完整安装与配置见 [安装文档](docs/installation.md)；生产值守见 [runbook](docs/runbook.md)。
+
+## 四、目录结构
+
 ```
 beacon/
-  beacon/                 鏍稿績妯″潡锛?2+锛?    cli.py                CLI 鍏ュ彛
-    goals.py              鐩爣闃熷垪
-    decomposer.py         鍒嗚В鍣?    auto_decompose.py     椋庨櫓鍒嗙骇涓庤嚜鍔ㄥ彂甯?    dispatcher.py         娲炬椿鍣?+ agent 韬唤缁戝畾
-    watchdog.py           鐪嬮棬鐙?    closer.py             鏀跺彛鍣紙鍚煡璇嗗弽棣堟帴绾匡級
-    report.py             鏅ㄦ姤鐢熸垚
-    llm_client.py         LLM 缃戝叧鍏滃簳
-    meter.py / ledger.py / budget.py   璁￠噺銆佽处鏈€侀绠楀奖瀛?    org.py / permissions.py / paths.py / access_control.py   缁勭粐銆佹潈闄愩€佺鎴烽殧绂汇€侀椄闂?    knowledge*.py         鍏辫剳鐭ヨ瘑搴擄紙妯″瀷/绠＄嚎/璐ㄩ噺闂?娉ㄥ叆/鍙嶉锛?    approval_chain.py     瀹℃壒鍝堝笇閾?    compliance.py         鍚堣椹鹃┒鑸辨暟鎹仛鍚?    console_auth.py / webui.py   鎺у埗鍙拌韩浠戒笌杞婚噺 Web 鍏ュ彛
-    app_contract.py / workflow_contract.py / plugin_contract.py   V13 棰勮璁″绾?  scripts/                瀹夎銆佸€煎畧銆侀獙鏀躲€佸璁¤剼鏈?  docs/                   瀹夎 / 杩愮淮 / 瀹夊叏 / 璐ㄩ噺 / 澶囦唤鏂囨。
-  tests/                  1031 涓敤渚嬶紙Windows / macOS / FreeBSD 澶氬钩鍙板疄娴嬶級
-  config/                 閰嶇疆绀轰緥锛堢ず渚嬫枃浠讹紝瀵嗛挜涓嶈繘浠擄級
+  beacon/                 核心模块（22+）
+    cli.py                CLI 入口
+    goals.py              目标队列
+    decomposer.py         分解器
+    auto_decompose.py     风险分级与自动发布
+    dispatcher.py         派活器 + agent 身份绑定
+    watchdog.py           看门狗
+    closer.py             收口器（含知识反馈接线）
+    report.py             晨报生成
+    llm_client.py         LLM 网关兜底
+    meter.py / ledger.py / budget.py   计量、账本、预算影子
+    org.py / permissions.py / paths.py / access_control.py   组织、权限、租户隔离、闸门
+    knowledge*.py         共脑知识库（模型/管线/质量门/注入/反馈）
+    approval_chain.py     审批哈希链
+    compliance.py         合规驾驶舱数据聚合
+    console_auth.py / webui.py   控制台身份与轻量 Web 入口
+    app_contract.py / workflow_contract.py / plugin_contract.py   V13 预设计契约
+  scripts/                安装、值守、验收、审计脚本
+  docs/                   安装 / 运维 / 安全 / 质量 / 备份文档
+  tests/                  1031 个用例（Windows / macOS / FreeBSD 多平台实测）
+  config/                 配置示例（示例文件，密钥不进仓）
 ```
 
-## 浜斻€侀厤缃笌瀵嗛挜
+## 五、配置与密钥
 
-浼樺厛绾э細**鐜鍙橀噺 `BEACON_*` > `config/beacon.yaml` > 鍐呯疆榛樿鍊?*銆?
-瀵嗛挜锛坵ebhook / 鏃ユ姤 / lightmem / harness token锛?*鍙蛋鐜鍙橀噺鎴栫郴缁熷嚟鎹簱**锛屼笉杩涗粨銆佷笉杩涙棩蹇椻€斺€擿log.py` 钀界洏鍓嶅 token/secret 绫诲瓧娈佃劚鏁忋€俉indows 鍊煎畧鐢?Credential Manager锛圖PAPI锛夛紝鏂拌繘绋嬩篃鑳芥寜闇€璇诲彇銆?
-## 鍏€侀獙璇佷笌璐ㄩ噺
+优先级：**环境变量 `BEACON_*` > `config/beacon.yaml` > 内置默认值**。
+
+密钥（webhook / 日报 / lightmem / harness token）**只走环境变量或系统凭据库**，不进仓、不进日志——`log.py` 落盘前对 token/secret 类字段脱敏。Windows 值守用 Credential Manager（DPAPI），新进程也能按需读取。
+
+## 六、验证与质量
 
 ```bash
-python -m pytest -q                       # 鍏ㄩ噺鍥炲綊锛?031 passed / 1 skipped锛?python scripts/security_scan.py --root .  # 瀵嗛挜闆舵硠婕忔壂鎻?python scripts/audit_realistic.py         # 璐磋繎鐜板疄鐨勮嚜鍔ㄥ寲楠屾敹锛堢湡瀹?CLI / 浜х墿 / 鎺ョ嚎锛?```
+python -m pytest -q                       # 全量回归（1031 passed / 1 skipped）
+python scripts/security_scan.py --root .  # 密钥零泄漏扫描
+python scripts/audit_realistic.py         # 贴近现实的自动化验收（真实 CLI / 产物 / 接线）
+```
 
-璐ㄩ噺绾緥锛?*鍒ゆ嵁鍏堣 + 鏁呮剰鏀瑰潖蹇呴』绾?+ 澶氬钩鍙板悓鐢ㄤ緥 + 鍏ㄩ噺绾㈤€愭潯褰掑洜**銆傝瑙?[璐ㄩ噺鏂囨。](docs/quality.md)銆?
-## 涓冦€佹枃妗ｇ储寮?
-- [瀹夎鏂囨。](docs/installation.md)鈥斺€斾粠闆跺埌璺戦€?- [OPC 涓庡皬鍨嬪叕鍙稿満鏅痌(docs/opc-small-company.md)鈥斺€旂湡瀹炶惤鍦扮敤娉?- [妗堜緥闆哴(docs/cases.md)鈥斺€斾粠鏃犱汉鍊煎畧鍒板叡鑴戣繘鍖?- [runbook](docs/runbook.md)鈥斺€旂敓浜у€煎畧 SOP
-- [瀹夊叏娌荤悊](docs/security.md)鈥斺€斾簲鏉℃不鐞嗚嚜璇?- [璐ㄩ噺鏂囨。](docs/quality.md)鈥斺€斿垽鎹笌鍙嶈窇绾緥
-- [澶囦唤鎭㈠](docs/backup.md)鈥斺€斿鐏炬紨缁?
+质量纪律：**判据先行 + 故意改坏必须红 + 多平台同用例 + 全量红逐条归因**。详见 [质量文档](docs/quality.md)。
+
+## 七、文档索引
+
+- [安装文档](docs/installation.md)——从零到跑通
+- [OPC 与小型公司场景](docs/opc-small-company.md)——真实落地用法
+- [案例集](docs/cases.md)——从无人值守到共脑进化
+- [runbook](docs/runbook.md)——生产值守 SOP
+- [安全治理](docs/security.md)——五条治理自证
+- [质量文档](docs/quality.md)——判据与反跑纪律
+- [备份恢复](docs/backup.md)——容灾演练
+
 ---
 
-> 鐏彴鐨勫彊浜嬩笉鍦ㄣ€屾洿鑱槑鐨?Agent銆嶏紝鑰屽湪銆屾洿鍙潬鐨勭粍缁囪兘鍔涖€嶁€斺€旇涓€涓汉鐨勫叕鍙革紝涔熻兘鍍忎竴鏀洟闃熶竴鏍疯繍杞€佹矇娣€鍜岃繘鍖栥€?
+> 灯台的叙事不在「更聪明的 Agent」，而在「更可靠的组织能力」——让一个人的公司，也能像一支团队一样运转、沉淀和进化。
