@@ -323,6 +323,16 @@ class ConsoleApp:
             status, decision = self.require_access(actor, action, resource)
             return self._json(status, decision)
 
+        # 控制台 JSON API / SSE：统一交给 webui_api 分发（身份接口已在上方处理）
+        if route.startswith("/api/"):
+            actor = self._actor(hdrs)
+            data = _form_or_json(body_text, hdrs.get("content-type", ""))
+            from . import webui_api
+            result = webui_api.build_api(self, method, route, query, data,
+                                         actor)
+            if result is not None:
+                return result
+
         # 控制台外壳：未登录 302 到 /login；登录后按 read 权限放行
         if route in ("/console", "/console/"):
             actor = self._actor(hdrs)
