@@ -59,7 +59,30 @@ python -m beacon.webui --host 127.0.0.1 --port 8080
 - 未登录访问任一 API → 401；越权 → 403，并 100% 落 `beacon.log` 审计；
 - 跨 org 数据 0 泄漏；审批/发布额外写入 `reports/approval_chain.jsonl` 哈希链。
 
-## 五、真人走查记录（待执行）
+## 五、冒烟自检（live_console_smoke.py）
+
+不想开浏览器时，用真实 HTTP 服务跑一遍控制台主链路：
+
+```bash
+python scripts/live_console_smoke.py
+```
+
+脚本在临时目录里造数据、起一个绑定到 `127.0.0.1` 随机端口的控制台服务，自动完成
+「未登录探测 → 登录 → 逐视图请求 → 退出服务」，全程不写仓库（goals/、drafts/ 等都在
+`tempfile.TemporaryDirectory` 里），不需要 npm 或外部服务。预期输出口径：
+
+- `1) 未登录 /api/overview: 401`——未登录访问任一 API 返回 401（`/console` 302 跳 `/login`）；
+- `2) 登录状态: 303 cookie: beacon_session=...`——用临时 token 登录，`beacon_session` Cookie 写入；
+- `3) /console`、`/api/overview`、`/api/goals`、`/api/approvals`、`/api/dispatch/preview`、
+  `/api/cards`、`/api/knowledge`、`/api/nights`、`/api/compliance`、`/static/index.html`
+  全部 `200 OK`（每行带 `len=` 响应字节数）；
+- 最后一行 `冒烟完成`。
+
+> 说明：当前脚本覆盖「登录 + 八视图 + 派活预览 + 未登录 401」的正向路径；**越权 403**
+> 由 `tests/test_webui_e2e.py` 与权限矩阵用例覆盖（见第四节），脚本本身不主动制造越权请求。
+> 把脚本内的临时 token 换成自己的 `BEACON_CONSOLE_TOKENS` 后，可复测真机权限分层。
+
+## 六、真人走查记录（待执行）
 
 > 任务卡要求「1 位非开发者 5 分钟内完成：登录 → 看驾驶舱 → 审批一张草稿 → 发布到 hive → 看板确认」，并记录计时与卡点原话。**执行 agent 不得冒充真人**，以下为待填模板。
 

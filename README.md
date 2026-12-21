@@ -43,6 +43,7 @@
 | 汇报器 | 实时状态走看板 SSE，阶段结果走晨间日报（文件 + webhook 双通道） |
 | 账本与成本 | 三级预算影子（目标/团队/agent），成本归属到卡，晨报带成本列 |
 | 安全治理 | 审批哈希链、岗位权限矩阵、租户隔离、密钥零泄漏扫描、越界审计、熔断快照 |
+| Web 控制台 | 八视图（总览 / 目标 / 审批 / 派活 / 卡片 / 知识 / 夜跑 / 合规）统筹全局；本地登录（`BEACON_CONSOLE_TOKENS` 或 `config/org.yaml` 成员），只绑 `127.0.0.1`，不对外暴露 |
 
 ## 三、快速开始
 
@@ -65,9 +66,13 @@ python -m beacon.cli preflight
 
 # 6. 跑一次真实编排（需配置 hive / lightharness / lightmem）
 python -m beacon.cli run-night
+
+# 7. 启动 Web 控制台（本地浏览器里看全局、审草稿、派活）
+python -m beacon.webui --host 127.0.0.1 --port 8080
+# 浏览器打开 http://127.0.0.1:8080/console ，用本地 Token 或 org.yaml 成员登录
 ```
 
-> 完整安装与配置见 [安装文档](docs/installation.md)；生产值守见 [runbook](docs/runbook.md)。
+> 完整安装与配置见 [安装文档](docs/installation.md)；生产值守见 [runbook](docs/runbook.md)；控制台登录、权限与八视图见 [控制台文档](docs/console.md)。
 
 ## 四、目录结构
 
@@ -89,8 +94,9 @@ beacon/
     approval_chain.py     审批哈希链
     compliance.py         合规驾驶舱数据聚合
     console_auth.py / webui.py   控制台身份与轻量 Web 入口
+    webui/                控制台前端静态资源（app.js / index.html / style.css / views 八视图）
     app_contract.py / workflow_contract.py / plugin_contract.py   V13 预设计契约
-  scripts/                安装、值守、验收、审计脚本
+  scripts/                安装、值守、验收、审计脚本（含 live_console_smoke.py 控制台 HTTP 冒烟）
   docs/                   安装 / 运维 / 安全 / 质量 / 备份文档
   tests/                  1031 个用例（Windows / macOS / FreeBSD 多平台实测）
   config/                 配置示例（示例文件，密钥不进仓）
@@ -115,6 +121,7 @@ python scripts/audit_realistic.py         # 贴近现实的自动化验收（真
 ## 七、文档索引
 
 - [安装文档](docs/installation.md)——从零到跑通
+- [控制台文档](docs/console.md)——Web 控制台八视图、登录、权限与发布到 hive
 - [OPC 与小型公司场景](docs/opc-small-company.md)——真实落地用法
 - [案例集](docs/cases.md)——从无人值守到共脑进化
 - [runbook](docs/runbook.md)——生产值守 SOP
