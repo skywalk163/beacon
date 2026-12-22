@@ -16,18 +16,23 @@ from pathlib import Path
 
 from . import approval as approval_mod
 from . import approval_chain as chain_mod
+from . import app_market as market_mod
+from . import apps as apps_mod
 from . import compliance as compliance_mod
 from . import dashboard_bridge as dash_mod
 from . import dispatcher as dispatch_mod
 from . import goals as goals_mod
+from . import intent as intent_mod
 from . import knowledge as knowledge_mod
 from . import log as log_mod
 from . import paths as paths_mod
+from . import permissions as perm_mod
 
 CHAIN_REL = Path("reports") / "approval_chain.jsonl"
 
 _APPROVAL_ACTION_RE = re.compile(
     r"^/api/approvals/(?P<draft_id>[^/]+)/(?P<action>approve|reject)$")
+_APP_PUBLISH_RE = re.compile(r"^/api/apps/(?P<app_id>[^/]+)/publish$")
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +251,24 @@ def _knowledge_view(entry: dict) -> dict:
     }
 
 
+def _apps_dir(app) -> Path:
+    """我的应用数据目录：<data_root>/apps（市场在其下 market/）。"""
+    return _root(app) / "apps"
+
+
+def _apps_deny(app, status: int, decision: dict, hint: str):
+    """应用端点统一拒绝响应：保留 decision 字段 + 中文提示（越权/未登录）。"""
+    payload = dict(decision or {})
+    payload["ok"] = False
+    payload["message"] = "请先登录" if status == 401 else hint
+    return app._json(status, payload)
+
+
+def _apps_actor_id(actor) -> str:
+    return str((actor or {}).get("id") or "") if isinstance(actor, dict) \
+        else str(actor or "")
+
+
 # ---------------------------------------------------------------------------
 # 分发入口
 # ---------------------------------------------------------------------------
@@ -268,6 +291,158 @@ def build_api(app, method: str, route: str, query: dict, body, actor):
         if status != 200:
             return deny(status, decision)
         return app._json(200, {"ok": True, "overview": _overview(app, actor)})
+
+    # -- 我的应用（V13 A-6）：列表 / 创建（权限封顶）---------------------
+    if route == "/api/apps":
+        if method == "GET":
+            status, decision = app.require_access(
+                actor, "read", _resource(actor or {}, kind="apps"))
+            if status != 200:
+                return _apps_deny(app, status, decision,
+                                  "权限不足：无法查看应用列表")
+            items = apps_mod.list_apps(actor, None, _apps_dir(app),
+                                       model=app.model())
+            return app._json(200, {"ok": True, "apps": items,
+                                   "count": len(items)})
+        if method == "POST":
+            status, decision = app.require_access(
+                actor, "add_goal", _resource(actor or {}, kind="apps"))
+            if status != 200:
+                return _apps_deny(app, status, decision,
+                                  "权限不足：无法创建应用")
+            name = str(body.get("name") or "").strip()
+            template_ref = str(body.get("template_ref")
+                               or body.get("template") or "").strip()
+            if not name:
+                return app._json(400, {"ok": False,
+                                       "message": "请填写应用名称",
+                                       "reason": "missing_name"})
+            if not template_ref:
+                return app._json(400, {"ok": False,
+                                       "message": "请选择应用模板",
+                                       "reason": "missing_template"})
+            spec = {"name": name, "template_ref": template_ref}
+            for key in ("org", "team", "owner"):
+                value = str(body.get(key) or "").strip()
+                if value:
+                    spec[key] = value
+            try:
+                created = apps_mod.create_app(
+                    actor, spec, perm_mod, apps_dir=_apps_dir(app),
+                    model=app.model(), log_file=app.log_file)
+            except apps_mod.AppPermissionError as exc:
+                log_mod.audit(app.log_file, "console.app_create_denied",
+                              actor=_apps_actor_id(actor),
+                              template_ref=template_ref,
+                              reason=str(exc)[:200])
+                return app._json(403, {
+                    "ok": False, "message": f"创建应用被拒绝：{exc}",
+                    "reason": str(exc), "status_code": 403})
+            except apps_mod.AppError as exc:
+                return app._json(400, {"ok": False,
+                                       "message": f"创建应用失败：{exc}",
+                                       "reason": str(exc)})
+            log_mod.audit(app.log_file, "console.app_created",
+                          app_id=created.get("id", ""),
+                          actor=_apps_actor_id(actor))
+            return app._json(201, {"ok": True, "app": created})
+        return app._json(405, {"ok": False,
+                               "message": "不支持的请求方法",
+                               "reason": "method_not_allowed"})
+
+    # -- 我的应用：自然语言 → 草稿（不消耗真 token）----------------------
+    if route == "/api/apps/intent":
+        if method != "POST":
+            return app._json(405, {"ok": False,
+                                   "message": "不支持的请求方法",
+                                   "reason": "method_not_allowed"})
+        status, decision = app.require_access(
+            actor, "read", _resource(actor or {}, kind="apps"))
+        if status != 200:
+            return _apps_deny(app, status, decision,
+                              "权限不足：无法解析自然语言意图")
+        text = str(body.get("text") or body.get("input") or "").strip()
+        if not text:
+            return app._json(400, {"ok": False,
+                                   "message": "请输入你的需求描述",
+                                   "reason": "missing_text"})
+        try:
+            parsed = intent_mod.parse_intent(text)
+        except intent_mod.IntentError as exc:
+            return app._json(400, {"ok": False,
+                                   "message": f"意图解析失败：{exc}",
+                                   "reason": str(exc)})
+        payload = {"ok": True, "intent": parsed,
+                   "app_draft": None, "goal_draft": None}
+        if parsed.get("kind") == "app":
+            payload["app_draft"] = intent_mod.to_app_draft(parsed)
+            payload["template_exists"] = intent_mod.suggested_template_exists(
+                parsed)
+        else:
+            payload["goal_draft"] = intent_mod.to_goal_draft(parsed)
+        log_mod.audit(app.log_file, "console.app_intent",
+                      actor=_apps_actor_id(actor), kind=parsed.get("kind"),
+                      source=parsed.get("source"))
+        return app._json(200, payload)
+
+    # -- 我的应用：模板市场（内置模板 + 已发布市场模板）------------------
+    if route == "/api/apps/templates":
+        if method != "GET":
+            return app._json(405, {"ok": False,
+                                   "message": "不支持的请求方法",
+                                   "reason": "method_not_allowed"})
+        status, decision = app.require_access(
+            actor, "read", _resource(actor or {}, kind="apps"))
+        if status != 200:
+            return _apps_deny(app, status, decision,
+                              "权限不足：无法查看模板市场")
+        try:
+            builtin = apps_mod.load_templates()
+        except apps_mod.AppError as exc:
+            return app._json(500, {"ok": False,
+                                   "message": f"读取内置模板失败：{exc}",
+                                   "reason": str(exc)})
+        market = market_mod.list_templates(
+            actor, None, _apps_dir(app) / "market", model=app.model())
+        return app._json(200, {
+            "ok": True, "templates": builtin, "market": market,
+            "count": len(builtin), "market_count": len(market)})
+
+    # -- 我的应用：发布模板（需 approve 权限）----------------------------
+    match = _APP_PUBLISH_RE.match(route)
+    if match:
+        if method != "POST":
+            return app._json(405, {"ok": False,
+                                   "message": "不支持的请求方法",
+                                   "reason": "method_not_allowed"})
+        app_id = match.group("app_id")
+        status, decision = app.require_access(
+            actor, "approve",
+            _resource(actor or {}, kind="app", app_id=app_id))
+        if status != 200:
+            return _apps_deny(app, status, decision,
+                              "权限不足：发布模板需要审批权限")
+        try:
+            record = market_mod.publish_template(
+                actor, app_id, _apps_dir(app) / "market",
+                apps_dir=_apps_dir(app), permissions=perm_mod,
+                model=app.model(), log_file=app.log_file)
+        except apps_mod.AppPermissionError as exc:
+            log_mod.audit(app.log_file, "console.app_publish_denied",
+                          actor=_apps_actor_id(actor), app_id=app_id,
+                          reason=str(exc)[:200])
+            return app._json(403, {
+                "ok": False,
+                "message": f"发布模板被拒绝：当前账号无权限或应用不可见",
+                "reason": str(exc), "status_code": 403})
+        except apps_mod.AppError as exc:
+            return app._json(404, {"ok": False,
+                                   "message": f"应用不存在或无法发布：{exc}",
+                                   "reason": str(exc)})
+        log_mod.audit(app.log_file, "console.app_published",
+                      actor=_apps_actor_id(actor), app_id=app_id,
+                      template_id=record.get("id", ""))
+        return app._json(201, {"ok": True, "template": record})
 
     # -- 目标 ---------------------------------------------------------
     if route == "/api/goals":

@@ -36,6 +36,7 @@
       <a href="#knowledge" data-view="knowledge">知识库</a>
       <a href="#nights" data-view="nights">夜跑记录</a>
       <a href="#compliance" data-view="compliance">合规与成本</a>
+      <a href="#apps" data-view="apps">我的应用</a>
     </nav>
 
     <main id="view-root" class="view-root" data-current-view="overview">
@@ -96,5 +97,47 @@
   </div>
 
   <script src="/static/app.js" defer></script>
+  <script>
+  /* T-1175 ·「我的应用」第九视图桥接：app.js 保持八视图核心不动，
+     当 hash 为 #apps 时由本脚本挂载 /static/views/apps.js。 */
+  (function () {
+    "use strict";
+    function isAppsHash() {
+      return String(window.location.hash || "").replace(/^#\/?/, "").trim() === "apps";
+    }
+    function renderApps() {
+      if (!isAppsHash()) { return; }
+      var api = window.BeaconConsole && window.BeaconConsole.api;
+      var root = document.getElementById("view-root");
+      var slot = document.getElementById("view-slot");
+      if (!api || !root || !slot) { return; }
+      var nav = document.getElementById("console-nav");
+      if (nav) {
+        Array.prototype.forEach.call(nav.querySelectorAll("a[data-view]"), function (a) {
+          var active = a.getAttribute("data-view") === "apps";
+          a.classList.toggle("active", active);
+          if (active) { a.setAttribute("aria-current", "page"); }
+          else { a.removeAttribute("aria-current"); }
+        });
+      }
+      root.setAttribute("data-current-view", "apps");
+      Array.prototype.forEach.call(root.querySelectorAll("section[data-view]"), function (section) {
+        section.hidden = true;
+      });
+      slot.hidden = false;
+      import("/static/views/apps.js").then(function () {
+        var mod = (window.BeaconViews || {}).apps;
+        if (mod && typeof mod.render === "function") {
+          mod.render(slot, { api: api, view: "apps", root: root, slot: slot });
+        }
+      }).catch(function () { /* 视图加载失败保持空白，不影响其余八视图 */ });
+    }
+    function scheduleApps() {
+      if (isAppsHash()) { setTimeout(renderApps, 0); }
+    }
+    window.addEventListener("hashchange", scheduleApps);
+    window.addEventListener("load", scheduleApps);
+  })();
+  </script>
 </body>
 </html>
