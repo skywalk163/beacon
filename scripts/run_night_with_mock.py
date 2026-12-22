@@ -124,7 +124,9 @@ def build_env(code_root: Path, data_root: Path, config_path: str,
     env["PYTHONUTF8"] = env.get("PYTHONUTF8") or "1"
     env["PYTHONIOENCODING"] = "utf-8"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = code_root.as_posix() + (
+    # Windows 下 Python 的 PYTHONPATH 必须是原生路径（反斜杠），POSIX as_posix()
+    # 路径在 python -m beacon.cli 时不会被识别，导致 ModuleNotFoundError。
+    env["PYTHONPATH"] = str(code_root) + (
         os.pathsep + existing if existing else "")
     return env
 
