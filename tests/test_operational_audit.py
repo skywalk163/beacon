@@ -90,11 +90,11 @@ def test_quality_gate_wiring_not_regressed():
 
 
 def test_config_consistency():
-    """配置层：权限动作集同源、预算影子未提前开、机密禁出网。"""
+    """配置层：权限动作集同源、预算硬顶已开（T-1181 enforce=true）、机密禁出网。"""
     sys.path.insert(0, str(ROOT))
     from beacon import org, permissions, budget, data_policy  # noqa: E402
     assert set(permissions.ACTIONS) == set(org.VALID_ACTIONS)
-    assert budget.load_budget_config().get("enforce") is False
+    assert budget.load_budget_config().get("enforce") is True
     conf = data_policy.load_data_residency_config().get("classes", {}).get("confidential", {})
     assert conf.get("egress") is False
 

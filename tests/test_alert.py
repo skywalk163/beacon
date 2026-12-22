@@ -6,9 +6,43 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from beacon import alert  # noqa: E402
+
+
+def _with_test_egress_whitelist(fn, prefixes):
+    """测试专用：在真实白名单基础上追加测试接收端前缀（仍走真实 data_policy 守卫）。"""
+    from beacon import data_policy as _dp
+
+    original = _dp.load_data_residency_config
+
+    def _load(path=None, root=None):
+        cfg = dict(original(path=path, root=root))
+        entries = list(cfg.get("whitelist") or [])
+        entries.append({
+            "id": "test-local-receiver", "kind": "webhook",
+            "approved": True, "hosts": [], "urls": [],
+            "prefixes": [
+                'http://127.0.0.1',
+                'http://localhost'
+            ],
+            "allows": ["public", "internal"],
+        })
+        cfg["whitelist"] = entries
+        return cfg
+
+    fn.setattr(_dp, "load_data_residency_config", _load)
+
+
+@pytest.fixture(autouse=True)
+def _allow_test_egress_targets(monkeypatch):
+    _with_test_egress_whitelist(monkeypatch, [
+        'http://127.0.0.1',
+        'http://localhost'
+    ])
 
 
 class _Resp:
