@@ -253,10 +253,28 @@ switch ($Action) {
         # 产物落 <DataRoot>/reports/night-<date>/；退出码语义：
         #   0=夜跑+验收通过；20=夜跑成功但验收未通过；21=夜跑成功但验收不可得；
         #   其余=夜跑/preflight/凭据失败的原退出码。
+        # T-1166：配置指向 mock 网关（llm_url 含 18099）时改走自包含脚本
+        # scripts/run_night_with_mock.py（同进程起 mock → run_night.sh → 退出清理）；
+        # 真网关仍严格走原 run_night.sh 路径，不引入 mock。
         $resolvedDataRoot = Resolve-BeaconDataRoot
         $runNightScript = Join-Path $RepoRoot 'scripts\run_night.sh'
+        $runNightWithMockScript = Join-Path $RepoRoot 'scripts\run_night_with_mock.py'
+        $modeLlmUrl = Get-BeaconConfigValue 'llm_url'
+        if (-not $modeLlmUrl -and $env:BEACON_LLM_URL) { $modeLlmUrl = $env:BEACON_LLM_URL }
+        $isMockGateway = [bool]($modeLlmUrl -and ($modeLlmUrl -match '18099'))
         $shRun = Resolve-BeaconShell -ExplicitPath $ShPath
-        if ($shRun -and (Test-Path -LiteralPath $runNightScript)) {
+        if ($isMockGateway) {
+            $env:BEACON_CODE_ROOT = ConvertTo-BeaconShPath $RepoRoot
+            $env:BEACON_DATA_ROOT = ConvertTo-BeaconShPath $resolvedDataRoot
+            if ($ConfigPath) { $env:BEACON_CONFIG = ConvertTo-BeaconShPath $ConfigPath }
+            $env:BEACON_PYTHON = ConvertTo-BeaconShPath $PythonPath
+            $env:BEACON_RUN_DATE = (Get-Date).ToString('yyyy-MM-dd')
+            $env:BEACON_VERIFY = '1'
+            Add-Content -LiteralPath $LogPath -Encoding UTF8 `
+                -Value ("[{0}] mock 网关联调模式（llm_url 含 18099）：python={1} script={2} data={3}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $PythonPath, $runNightWithMockScript, $resolvedDataRoot)
+            & $PythonPath $runNightWithMockScript *>> $LogPath
+            $code = $LASTEXITCODE
+        } elseif ($shRun -and (Test-Path -LiteralPath $runNightScript)) {
             $env:BEACON_CODE_ROOT = ConvertTo-BeaconShPath $RepoRoot
             $env:BEACON_DATA_ROOT = ConvertTo-BeaconShPath $resolvedDataRoot
             if ($ConfigPath) { $env:BEACON_CONFIG = ConvertTo-BeaconShPath $ConfigPath }
