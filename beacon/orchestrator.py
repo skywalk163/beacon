@@ -46,6 +46,7 @@ from . import log as log_mod
 from . import preflight as preflight_mod
 from . import report as report_mod
 from . import watchdog as wd_mod
+from . import workflow_runner as wf_runner_mod
 
 # 在途状态（看门狗 / 夜跑空闲判定用）
 IN_FLIGHT_STATES = ("assigned", "claimed", "in_progress", "doing", "running",
@@ -278,7 +279,7 @@ def _record_decompose_usage(ledger_path: Path, goal_id: str,
 
 def _decompose_goal(goal: dict, *, harness, context_provider,
                     rules_path: Path, drafts_dir: Path,
-                    log_file: Path) -> list[dict]:
+                    log_file: Path, max_paths: int | None = None) -> list[dict]:
     rules = dec_mod.load_risk_rules(rules_path)
     context = context_provider(goal) if context_provider else {}
     goal_text = f"目标：{goal.get('title', '')}\n{goal.get('body', '')}"
@@ -291,6 +292,8 @@ def _decompose_goal(goal: dict, *, harness, context_provider,
         except (TypeError, json.JSONDecodeError) as exc:
             raise dec_mod.DecomposeError(
                 f"分解计划不是合法 JSON：{exc}") from exc
+    if max_paths:
+        plan = list(plan)[:int(max_paths)]
     drafts = dec_mod.build_drafts(goal, plan, rules, log_file)
     dec_mod.write_drafts(drafts_dir, drafts, log_file)
     return drafts
@@ -361,8 +364,14 @@ def run_once(config: dict | None = None, *,
              preflight: dict | None = None,
              state_path: str | Path | None = None,
              now=None,
-             circuit_breaker=None) -> dict:
-    """跑一轮完整编排；dry_run=True 时只读、零写副作用。"""
+             circuit_breaker=None,
+             workflow=None) -> dict:
+    """跑一轮完整编排；dry_run=True 时只读、零写副作用。
+
+    workflow（可选）：workflow.yaml 路径 / 应用记录 / 内联 workflow dict。
+    传入时按七阶段开关与参数决定 decompose/approve/dispatch/watchdog/close/report
+    是否执行及参数；不传时行为与 V10 逐字节一致（默认全开）。
+    """
     root_path = Path(root) if root else Path(__file__).resolve().parent.parent
     config = _merge_config(config)
     env = dict(os.environ)
@@ -441,12 +450,45 @@ def run_once(config: dict | None = None, *,
             except Exception:  # noqa: BLE001 —— 熔断记账失败不覆盖原错误
                 pass
 
+    # T-1173：可选 workflow 驱动（不传 = wf None，后续每处都走原 V10 分支）
+    wf = None
+    if workflow is not None:
+        wf = wf_runner_mod.load_workflow(workflow)
+
+    def _wf_stage_on(name: str) -> bool:
+        return True if wf is None else wf_runner_mod.stage_enabled(wf, name)
+
+    def _wf_params(name: str) -> dict:
+        return {} if wf is None else wf_runner_mod.stage_params(wf, name)
+
     active_goals = goals_mod.list_goals(goals_dir, status="active")
+    if wf is not None:
+        if not _wf_stage_on("goal"):
+            active_goals = []
+        else:
+            try:
+                max_goals = int(_wf_params("goal").get("max") or 0)
+            except (TypeError, ValueError):
+                max_goals = 0
+            if max_goals > 0:
+                active_goals = active_goals[:max_goals]
 
     # -- 1) 分解（目标 → 草稿）------------------------------------------
     decompose_info = {"planned": [], "decomposed": [], "skipped": [],
                       "errors": []}
-    for goal in active_goals:
+    decompose_disabled = wf is not None and not _wf_stage_on("decompose")
+    decompose_max_paths = None
+    if decompose_disabled:
+        decompose_info["skipped"].append(
+            {"stage": "decompose", "reason": "workflow_stage_disabled"})
+        decompose_info["disabled"] = True
+    elif wf is not None:
+        try:
+            decompose_max_paths = int(
+                _wf_params("decompose").get("max_paths") or 0) or None
+        except (TypeError, ValueError):
+            decompose_max_paths = None
+    for goal in ([] if decompose_disabled else active_goals):
         goal_id = str(goal.get("id", ""))
         if not goal_id:
             continue
@@ -467,7 +509,7 @@ def run_once(config: dict | None = None, *,
                 drafts = _decompose_goal(
                     goal, harness=harness, context_provider=context_provider,
                     rules_path=rules_path, drafts_dir=drafts_dir,
-                    log_file=log_file)
+                    log_file=log_file, max_paths=decompose_max_paths)
             ledger_entries = _record_decompose_usage(
                 ledger_path, goal_id, usage_records, log_file=log_file)
             decompose_info["decomposed"].append(
@@ -483,7 +525,15 @@ def run_once(config: dict | None = None, *,
     auto_enabled = _as_bool(
         config.get("auto_decompose",
                    os.environ.get("BEACON_AUTO_DECOMPOSE", "1")), True)
-    if not auto_enabled:
+    approve_wf_off = wf is not None and not _wf_stage_on("approve")
+    approve_human_only = (wf is not None and not approve_wf_off
+                          and _wf_params("approve").get("mode") == "human")
+    if approve_wf_off:
+        approve_info = {"skipped": True, "reason": "workflow_stage_disabled"}
+    elif approve_human_only:
+        approve_info = {"skipped": True,
+                        "reason": "workflow_approve_mode_human"}
+    elif not auto_enabled:
         approve_info = {"skipped": True,
                         "reason": "auto_decompose_disabled"}
     elif not circuit_breaker.allow_auto():
@@ -500,57 +550,75 @@ def run_once(config: dict | None = None, *,
             _record_error("approve", exc)
 
     # -- 3) 派活（approved 草稿 → hive 卡片）----------------------------
-    dispatch_info = {"planned": [], "published": [], "errors": []}
-    try:
-        pending_approval = approval_mod.count_pending(drafts_dir)
-    except Exception as exc:  # noqa: BLE001
-        pending_approval = 0
-        _record_error("approval.pending", exc)
-    dispatch_info["pending_approval"] = pending_approval
-    try:
-        approved = disp_mod.load_approved_drafts(drafts_dir)
-    except Exception as exc:  # noqa: BLE001
-        approved = []
-        _record_error("dispatch.load", exc)
-    pending = [d for d in approved
-               if str(d.get("id", "")) not in published_map]
-    try:
-        ordered = disp_mod.topo_sort(pending) if pending else []
-    except Exception as exc:  # noqa: BLE001
-        ordered = []
-        _record_error("dispatch.topo", exc)
-    agents = disp_mod.load_agents(agents_csv)
-    for raw_draft in ordered:
-        draft = _normalize_draft(raw_draft)
-        draft_id = str(draft.get("id", ""))
-        agent = disp_mod.match_agent(draft, agents)
-        if dry_run:
-            dispatch_info["planned"].append({
-                "draft_id": draft_id,
-                "title": str(draft.get("title", "")),
-                "agent": agent,
-                "repo": str(draft.get("repo", "")),
-            })
-            continue
-        # 自动动作前查熔断：熔断打开时禁止派活（publish）
-        if not circuit_breaker.allow_auto():
-            dispatch_info.setdefault("circuit_blocked", []).append(draft_id)
-            continue
+    dispatch_disabled = wf is not None and not _wf_stage_on("dispatch")
+    dispatch_limit = None
+    if wf is not None and not dispatch_disabled:
+        dp = _wf_params("dispatch")
         try:
-            published = disp_mod.publish_card(
-                draft, hive_dir=hive_dir, agent=agent, runner=hive_runner)
-            published["draft_id"] = draft_id
-            dispatch_info["published"].append(published)
-            if published.get("status") in ("published", "lost"):
-                published_map[draft_id] = {
-                    "card_id": published.get("id"),
-                    "status": published.get("status"),
-                    "agent": agent,
-                }
+            dispatch_limit = int(dp.get("max_concurrency") or 0) or None
+        except (TypeError, ValueError):
+            dispatch_limit = None
+        if dp.get("strategy") == "serial":
+            dispatch_limit = 1 if dispatch_limit is None \
+                else min(dispatch_limit, 1)
+    if dispatch_disabled:
+        dispatch_info = {"planned": [], "published": [], "errors": [],
+                         "skipped": True, "reason": "workflow_stage_disabled"}
+        pending_approval = 0
+    else:
+        dispatch_info = {"planned": [], "published": [], "errors": []}
+        try:
+            pending_approval = approval_mod.count_pending(drafts_dir)
         except Exception as exc:  # noqa: BLE001
-            dispatch_info["errors"].append(
-                {"draft_id": draft_id, "error": str(exc)})
-            _record_error("dispatch", exc, draft_id=draft_id)
+            pending_approval = 0
+            _record_error("approval.pending", exc)
+        dispatch_info["pending_approval"] = pending_approval
+        try:
+            approved = disp_mod.load_approved_drafts(drafts_dir)
+        except Exception as exc:  # noqa: BLE001
+            approved = []
+            _record_error("dispatch.load", exc)
+        pending = [d for d in approved
+                   if str(d.get("id", "")) not in published_map]
+        try:
+            ordered = disp_mod.topo_sort(pending) if pending else []
+        except Exception as exc:  # noqa: BLE001
+            ordered = []
+            _record_error("dispatch.topo", exc)
+        if dispatch_limit is not None:
+            ordered = ordered[:dispatch_limit]
+        agents = disp_mod.load_agents(agents_csv)
+        for raw_draft in ordered:
+            draft = _normalize_draft(raw_draft)
+            draft_id = str(draft.get("id", ""))
+            agent = disp_mod.match_agent(draft, agents)
+            if dry_run:
+                dispatch_info["planned"].append({
+                    "draft_id": draft_id,
+                    "title": str(draft.get("title", "")),
+                    "agent": agent,
+                    "repo": str(draft.get("repo", "")),
+                })
+                continue
+            # 自动动作前查熔断：熔断打开时禁止派活（publish）
+            if not circuit_breaker.allow_auto():
+                dispatch_info.setdefault("circuit_blocked", []).append(draft_id)
+                continue
+            try:
+                published = disp_mod.publish_card(
+                    draft, hive_dir=hive_dir, agent=agent, runner=hive_runner)
+                published["draft_id"] = draft_id
+                dispatch_info["published"].append(published)
+                if published.get("status") in ("published", "lost"):
+                    published_map[draft_id] = {
+                        "card_id": published.get("id"),
+                        "status": published.get("status"),
+                        "agent": agent,
+                    }
+            except Exception as exc:  # noqa: BLE001
+                dispatch_info["errors"].append(
+                    {"draft_id": draft_id, "error": str(exc)})
+                _record_error("dispatch", exc, draft_id=draft_id)
 
     # -- 4) 看门狗值守（只读 status + 规则判定；dry-run 不落审计）--------
     rules = {
@@ -560,116 +628,146 @@ def run_once(config: dict | None = None, *,
         "gc_grace_seconds": int(config.get("gc_grace_seconds", 60)),
         "retry_counts": dict(state.get("retry_counts", {}) or {}),
     }
-    try:
-        watchdog_info = _watchdog_stage(
-            hive_dir, rules, runner=hive_runner, log_file=log_file,
-            dry_run=dry_run, now=now,
-            auto_allowed=circuit_breaker.allow_auto)
-        if not dry_run:
-            for action in watchdog_info.get("actions", []):
-                try:
-                    circuit_breaker.record_alert(
-                        f"watchdog {action.get('card')}: "
-                        f"{action.get('reason')}")
-                except Exception:  # noqa: BLE001
-                    pass
-            # T-1112：看门狗判失败的卡 → 引用知识条目写 rejected 反馈
-            failed_cards = [str(a.get("card")) for a in
-                            watchdog_info.get("actions", [])
-                            if str(a.get("reason", "")).startswith(
-                                "verify_failed")]
-            failed_cards = [cid for cid in failed_cards
-                            if cid not in feedback_rejected]
-            if failed_cards:
-                try:
-                    watchdog_info["knowledge_feedback"] = \
-                        _collect_rejected_feedback(
-                            failed_cards, results_dir=results_dir,
-                            goals_dir=goals_dir, root_path=root_path,
-                            endpoint=lightmem_url, token=lightmem_token,
-                            poster=poster, env=env, log_file=log_file)
-                    for item in watchdog_info["knowledge_feedback"]:
-                        cid = str(item.get("card_id") or "")
-                        if item.get("applied") and cid not in feedback_rejected:
-                            feedback_rejected.append(cid)
-                except Exception as exc:  # noqa: BLE001 —— 反馈不中断夜跑
-                    watchdog_info["knowledge_feedback"] = []
-                    try:
-                        log_mod.audit(log_file, "knowledge.feedback_failed",
-                                      stage="watchdog", error=str(exc)[:200])
-                    except OSError:
-                        pass
-    except Exception as exc:  # noqa: BLE001
-        watchdog_info = {"actions": [], "summary": {
-            "total": 0, "acted": 0, "by_reason": {}},
+    watchdog_wf_off = wf is not None and not _wf_stage_on("watchdog")
+    watchdog_mode_ignore = False
+    if wf is not None and not watchdog_wf_off:
+        wp = _wf_params("watchdog")
+        watchdog_mode_ignore = wp.get("mode") == "ignore"
+        try:
+            timeout_s = int(wp.get("timeout") or 0)
+        except (TypeError, ValueError):
+            timeout_s = 0
+        if timeout_s > 0:
+            rules["lease_minutes"] = max(1, timeout_s // 60)
+    if watchdog_wf_off or watchdog_mode_ignore:
+        watchdog_info = {
+            "actions": [], "summary": {"total": 0, "acted": 0,
+                                       "by_reason": {}},
             "cards_total": 0, "in_flight": [], "read_only": bool(dry_run),
-            "error": str(exc)}
-        _record_error("watchdog", exc)
+            "skipped": True,
+            "reason": ("workflow_stage_disabled" if watchdog_wf_off
+                       else "workflow_watchdog_mode_ignore"),
+        }
+    else:
+        try:
+            watchdog_info = _watchdog_stage(
+                hive_dir, rules, runner=hive_runner, log_file=log_file,
+                dry_run=dry_run, now=now,
+                auto_allowed=circuit_breaker.allow_auto)
+            if not dry_run:
+                for action in watchdog_info.get("actions", []):
+                    try:
+                        circuit_breaker.record_alert(
+                            f"watchdog {action.get('card')}: "
+                            f"{action.get('reason')}")
+                    except Exception:  # noqa: BLE001
+                        pass
+                # T-1112：看门狗判失败的卡 → 引用知识条目写 rejected 反馈
+                failed_cards = [str(a.get("card")) for a in
+                                watchdog_info.get("actions", [])
+                                if str(a.get("reason", "")).startswith(
+                                    "verify_failed")]
+                failed_cards = [cid for cid in failed_cards
+                                if cid not in feedback_rejected]
+                if failed_cards:
+                    try:
+                        watchdog_info["knowledge_feedback"] = \
+                            _collect_rejected_feedback(
+                                failed_cards, results_dir=results_dir,
+                                goals_dir=goals_dir, root_path=root_path,
+                                endpoint=lightmem_url, token=lightmem_token,
+                                poster=poster, env=env, log_file=log_file)
+                        for item in watchdog_info["knowledge_feedback"]:
+                            cid = str(item.get("card_id") or "")
+                            if item.get("applied") and cid not in feedback_rejected:
+                                feedback_rejected.append(cid)
+                    except Exception as exc:  # noqa: BLE001 —— 反馈不中断夜跑
+                        watchdog_info["knowledge_feedback"] = []
+                        try:
+                            log_mod.audit(log_file, "knowledge.feedback_failed",
+                                          stage="watchdog",
+                                          error=str(exc)[:200])
+                        except OSError:
+                            pass
+        except Exception as exc:  # noqa: BLE001
+            watchdog_info = {"actions": [], "summary": {
+                "total": 0, "acted": 0, "by_reason": {}},
+                "cards_total": 0, "in_flight": [], "read_only": bool(dry_run),
+                "error": str(exc)}
+            _record_error("watchdog", exc)
 
     # -- 5) 收口（results → close → lightmem 沉淀 → 目标状态）------------
     closer_info = {"planned": [], "closed": [], "denied": [], "errors": []}
-    try:
-        landed = closer_mod.list_landed(results_dir)
-    except Exception as exc:  # noqa: BLE001
-        landed = []
-        _record_error("closer.list", exc)
-    new_cards = [cid for cid in landed if cid not in closed_list]
-    # T-1110：收口前逐个过读目标闸门；越权目标跳过收口，100% 落审计。
-    allowed_cards: list[str] = []
-    for card_id in new_cards:
+    closer_disabled = wf is not None and not _wf_stage_on("close")
+    if closer_disabled:
+        closer_info = {"planned": [], "closed": [], "denied": [], "errors": [],
+                       "skipped": True, "reason": "workflow_stage_disabled"}
+    else:
         try:
-            result = closer_mod.read_result(results_dir, card_id)
-            goal_id = str((result or {}).get("goal_id", ""))
-        except Exception:  # noqa: BLE001 —— 结果损坏交给 collect_close 原样报错
-            goal_id = ""
-        try:
-            decision = _guard_goal_close(
-                goal_id, goals_dir, log_file=log_file, audit=not dry_run)
-        except Exception as exc:  # noqa: BLE001 —— 闸门异常按拒绝处理，不中断收口
-            decision = {"allow": False,
-                        "reason": f"guard_error:{str(exc)[:160]}"}
-        if decision.get("allow"):
-            allowed_cards.append(card_id)
-            continue
-        closer_info["denied"].append({
-            "card_id": card_id, "goal_id": goal_id,
-            "reason": decision.get("reason", ""),
-        })
-        if not dry_run:
-            try:
-                log_mod.audit(log_file, "closer.denied", card_id=card_id,
-                              goal_id=goal_id,
-                              reason=decision.get("reason", ""))
-            except OSError:
-                pass
-    if dry_run:
-        for card_id in allowed_cards:
+            landed = closer_mod.list_landed(results_dir)
+        except Exception as exc:  # noqa: BLE001
+            landed = []
+            _record_error("closer.list", exc)
+        new_cards = [cid for cid in landed if cid not in closed_list]
+        # T-1110：收口前逐个过读目标闸门；越权目标跳过收口，100% 落审计。
+        allowed_cards: list[str] = []
+        for card_id in new_cards:
             try:
                 result = closer_mod.read_result(results_dir, card_id)
-            except Exception:  # noqa: BLE001
-                result = {}
-            closer_info["planned"].append({
-                "card_id": card_id,
-                "goal_id": str((result or {}).get("goal_id", "")),
+                goal_id = str((result or {}).get("goal_id", ""))
+            except Exception:  # noqa: BLE001 —— 结果损坏交给 collect_close 原样报错
+                goal_id = ""
+            try:
+                decision = _guard_goal_close(
+                    goal_id, goals_dir, log_file=log_file, audit=not dry_run)
+            except Exception as exc:  # noqa: BLE001 —— 闸门异常按拒绝处理，不中断收口
+                decision = {"allow": False,
+                            "reason": f"guard_error:{str(exc)[:160]}"}
+            if decision.get("allow"):
+                allowed_cards.append(card_id)
+                continue
+            closer_info["denied"].append({
+                "card_id": card_id, "goal_id": goal_id,
+                "reason": decision.get("reason", ""),
             })
-    elif allowed_cards and not circuit_breaker.allow_auto():
-        # 自动动作前查熔断：熔断打开时禁止收口（close / lightmem 沉淀）
-        closer_info["circuit_blocked"] = list(allowed_cards)
-    elif allowed_cards:
-        try:
-            closed = closer_mod.collect_close(
-                results_dir, goals_dir, hive_dir=hive_dir, cards=allowed_cards,
-                endpoint=lightmem_url, token=lightmem_token,
-                poster=poster, runner=hive_runner, log_file=log_file,
-                knowledge_root=root_path)
-            closer_info["closed"] = closed
-            for item in closed:
-                card_id = item.get("card_id")
-                if card_id and card_id not in closed_list:
-                    closed_list.append(card_id)
-        except Exception as exc:  # noqa: BLE001
-            closer_info["errors"].append({"error": str(exc)})
-            _record_error("closer", exc)
+            if not dry_run:
+                try:
+                    log_mod.audit(log_file, "closer.denied", card_id=card_id,
+                                  goal_id=goal_id,
+                                  reason=decision.get("reason", ""))
+                except OSError:
+                    pass
+        if dry_run:
+            for card_id in allowed_cards:
+                try:
+                    result = closer_mod.read_result(results_dir, card_id)
+                except Exception:  # noqa: BLE001
+                    result = {}
+                closer_info["planned"].append({
+                    "card_id": card_id,
+                    "goal_id": str((result or {}).get("goal_id", "")),
+                })
+        elif allowed_cards and not circuit_breaker.allow_auto():
+            # 自动动作前查熔断：熔断打开时禁止收口（close / lightmem 沉淀）
+            closer_info["circuit_blocked"] = list(allowed_cards)
+        elif allowed_cards:
+            try:
+                closed = closer_mod.collect_close(
+                    results_dir, goals_dir, hive_dir=hive_dir,
+                    cards=allowed_cards,
+                    endpoint=lightmem_url, token=lightmem_token,
+                    poster=poster, runner=hive_runner, log_file=log_file,
+                    knowledge_root=root_path)
+                closer_info["closed"] = closed
+                for item in closed:
+                    card_id = item.get("card_id")
+                    if card_id and card_id not in closed_list:
+                        closed_list.append(card_id)
+            except Exception as exc:  # noqa: BLE001
+                closer_info["errors"].append({"error": str(exc)})
+                _record_error("closer", exc)
+    if wf is not None:
+        closer_info["strategy"] = str(_wf_params("close").get("strategy") or "")
 
     # -- 6) 晨报 ---------------------------------------------------------
     failures = [a for a in watchdog_info.get("actions", [])
@@ -698,7 +796,18 @@ def run_once(config: dict | None = None, *,
             + (f"；现场快照 {snapshot_path}" if snapshot_path else ""))
     if pending_approval > 0:
         suggestions.append(f"待审计：{pending_approval} 张待审")
-    if dry_run:
+    report_disabled = wf is not None and not _wf_stage_on("report")
+    if report_disabled:
+        report_info = {
+            "path": str(report_path),
+            "written": False,
+            "stats": stats,
+            "pending_approval": pending_approval,
+            "ledger_path": str(ledger_path),
+            "skipped": True,
+            "reason": "workflow_stage_disabled",
+        }
+    elif dry_run:
         preview_cost_rows = None
         try:
             from . import cost_report as cost_mod
@@ -717,21 +826,47 @@ def run_once(config: dict | None = None, *,
                 cost_rows=preview_cost_rows),
         }
     else:
-        try:
-            written = report_mod.write_daily(
-                report_path, stats, conclusions, suggestions,
-                pending_approval=pending_approval,
-                ledger_path=ledger_path)
-            report_info = {"path": str(written), "written": True,
-                           "stats": stats,
-                           "pending_approval": pending_approval,
-                           "ledger_path": str(ledger_path)}
-        except Exception as exc:  # noqa: BLE001
-            report_info = {"path": str(report_path), "written": False,
-                           "stats": stats,
-                           "pending_approval": pending_approval,
-                           "error": str(exc)}
-            _record_error("report", exc)
+        report_mode_json = (wf is not None
+                            and _wf_params("report").get("mode") == "json")
+        if report_mode_json:
+            try:
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "stats": stats,
+                    "conclusions": conclusions,
+                    "suggestions": suggestions,
+                    "pending_approval": pending_approval,
+                }
+                report_path.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
+                report_info = {"path": str(report_path), "written": True,
+                               "stats": stats,
+                               "pending_approval": pending_approval,
+                               "ledger_path": str(ledger_path),
+                               "mode": "json"}
+            except Exception as exc:  # noqa: BLE001
+                report_info = {"path": str(report_path), "written": False,
+                               "stats": stats,
+                               "pending_approval": pending_approval,
+                               "error": str(exc)}
+                _record_error("report", exc)
+        else:
+            try:
+                written = report_mod.write_daily(
+                    report_path, stats, conclusions, suggestions,
+                    pending_approval=pending_approval,
+                    ledger_path=ledger_path)
+                report_info = {"path": str(written), "written": True,
+                               "stats": stats,
+                               "pending_approval": pending_approval,
+                               "ledger_path": str(ledger_path)}
+            except Exception as exc:  # noqa: BLE001
+                report_info = {"path": str(report_path), "written": False,
+                               "stats": stats,
+                               "pending_approval": pending_approval,
+                               "error": str(exc)}
+                _record_error("report", exc)
 
     # -- 状态落盘（dry-run 绝不写）--------------------------------------
     if not dry_run:
@@ -772,6 +907,14 @@ def run_once(config: dict | None = None, *,
         "published": dispatch_info["published"],
         "closed": closer_info["closed"],
     }
+    if wf is not None:
+        result["workflow"] = {
+            "id": str(wf.get("id") or ""),
+            "stages": {name: bool(node.get("enabled"))
+                       for name, node in (wf.get("stages") or {}).items()},
+            "params": {name: dict(node.get("params") or {})
+                       for name, node in (wf.get("stages") or {}).items()},
+        }
     if preflight is not None:
         result["preflight"] = preflight
     return result
