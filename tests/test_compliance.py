@@ -179,7 +179,7 @@ def test_collect_six_dimensions_exact(tmp_path):
         "ledger": {"available": True, "corrupted": False, "entries": 1,
                    "usage_entries": 1, "tokens_total": 1500},
         "budget_config": {"available": True, "valid": True,
-                          "enforce": False, "alert_threshold": 0.8},
+                          "enforce": True, "alert_threshold": 0.8},
     }
     assert dims["cost"] == expected_cost
 
