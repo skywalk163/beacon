@@ -1,0 +1,12 @@
+# 灯台 Beacon · V13 A-1 内置应用模板：财务对账（T-1170）
+# 校验器：beacon/app_contract.py::validate_template
+id: tpl-finance-reconcile
+title: 财务对账
+risk_level: medium
+required_roles: [member]
+max_permissions: [add_goal, read, publish_draft, dispatch]
+budget_defaults:
+  unit: tokens
+  limit: 50000
+workflow_ref: wf-finance-reconcile
+depends_knowledge: [K-FIN-001]

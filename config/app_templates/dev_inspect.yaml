@@ -1,0 +1,12 @@
+# 灯台 Beacon · V13 A-1 内置应用模板：研发巡检（T-1170）
+# 校验器：beacon/app_contract.py::validate_template
+id: tpl-dev-inspect
+title: 研发巡检
+risk_level: medium
+required_roles: [member]
+max_permissions: [add_goal, read, publish_draft, dispatch]
+budget_defaults:
+  unit: tokens
+  limit: 100000
+workflow_ref: wf-dev-inspect
+depends_knowledge: [K-DEV-001]

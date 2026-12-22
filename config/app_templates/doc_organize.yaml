@@ -1,0 +1,12 @@
+# 灯台 Beacon · V13 A-1 内置应用模板：文档整理（T-1170）
+# 校验器：beacon/app_contract.py::validate_template
+id: tpl-doc-organize
+title: 文档整理
+risk_level: low
+required_roles: [member]
+max_permissions: [add_goal, read]
+budget_defaults:
+  unit: tokens
+  limit: 20000
+workflow_ref: wf-doc-organize
+depends_knowledge: []
