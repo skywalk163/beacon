@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import data_policy as data_policy_mod
 from . import log as log_mod
 from . import paths as paths_mod
 
@@ -230,6 +231,49 @@ def _safe_url(url: str) -> str:
         return ""
 
 
+
+_DEFAULT_EGRESS_ACTOR = {
+    "id": "beacon-egress", "org": "default", "team": "default",
+    "position": "owner"}
+
+
+def _resolve_egress_actor(actor=None):
+    """外发守卫主体：显式参数 > BEACON_EGRESS_ACTOR（JSON/成员 id）> 系统 owner。"""
+    if isinstance(actor, dict) and actor:
+        return dict(actor)
+    if isinstance(actor, str) and actor.strip():
+        return actor.strip()
+    raw = str(os.environ.get("BEACON_EGRESS_ACTOR") or "").strip()
+    if raw:
+        if raw.startswith("{"):
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    return loaded
+            except ValueError:
+                pass
+        return raw
+    return dict(_DEFAULT_EGRESS_ACTOR)
+
+
+def _resolve_data_class(explicit=None, env_key: str = "",
+                        payload=None) -> str:
+    """数据分级：显式参数 > 路径专属 env > 全局 env > 载荷标记 > internal。"""
+    for candidate in (explicit, os.environ.get(env_key) if env_key else None,
+                      os.environ.get("BEACON_EGRESS_DATA_CLASS")):
+        if candidate not in (None, ""):
+            return str(candidate)
+    if isinstance(payload, dict):
+        candidates = [payload.get("data_class")]
+        stats = payload.get("stats")
+        if isinstance(stats, dict):
+            candidates.append(stats.get("data_class"))
+        for marker in candidates:
+            if marker not in (None, ""):
+                return str(marker)
+    return "internal"
+
+
 def _sanitize(text: str, token: str = "") -> str:
     if token:
         text = text.replace(token, "***")
@@ -250,7 +294,10 @@ def write_daily(report_path: str | Path, stats: dict,
                 streak_target_nights: int | None = None,
                 org: str | None = None,
                 team: str | None = None,
-                scope: dict | None = None) -> Path:
+                scope: dict | None = None,
+                data_class: str | None = None,
+                actor=None,
+                egress_config: dict | None = None) -> Path:
     """晨报落盘并尝试 webhook 双通道投递，返回日报文件路径。
 
     - 文件通道：始终落盘（reports/daily.md 等），含待审计数、连续值守行与成本列。
@@ -319,7 +366,9 @@ def write_daily(report_path: str | Path, stats: dict,
                                tenant=tenant_scope)
         send_webhook(stats, conclusions, url=webhook_url,
                      token=webhook_token, suggestions=suggestions,
-                     digest=digest, opener=opener)
+                     digest=digest, opener=opener,
+                     log_file="beacon.log", data_class=data_class,
+                     actor=actor, egress_config=egress_config)
     return report_path
 
 
@@ -329,7 +378,10 @@ def send_webhook(stats: dict, conclusions: list[str],
                  suggestions: list[str] | None = None,
                  digest: str | None = None,
                  opener=None,
-                 log_file: str | Path = "beacon.log") -> dict | None:
+                 log_file: str | Path = "beacon.log",
+                 data_class: str | None = None,
+                 actor=None,
+                 egress_config: dict | None = None) -> dict | None:
     """webhook 通道（可选；密钥走环境变量，未配置时静默跳过返回 None）。
 
     发送失败不抛异常：返回 {"status": "failed", ...} 并记审计 error。
@@ -344,6 +396,40 @@ def send_webhook(stats: dict, conclusions: list[str],
                "digest": digest or render_digest(
                    stats, conclusions, suggestions or []),
                "type": "beacon-daily-report"}
+    resolved_class = _resolve_data_class(
+        data_class, "BEACON_REPORT_DATA_CLASS", payload)
+    resolved_actor = _resolve_egress_actor(actor)
+    try:
+        policy = data_policy_mod.guard_report_export(
+            url, resolved_class, resolved_actor, config=egress_config,
+            log_file=log_file)
+    except Exception as exc:  # noqa: BLE001 - 守卫失败不中断夜跑，失败闭合拒发
+        error = _sanitize(f"{type(exc).__name__}: {exc}", token or "")
+        try:
+            log_mod.audit(log_file, "report.egress_guard_failed", level="error",
+                          url=_safe_url(url), error=error)
+        except OSError:
+            pass
+        return {"status": "blocked", "blocked": True, "allow": False,
+                "decision": "deny", "reason": "guard_failed",
+                "url": _safe_url(url), "data_class": resolved_class,
+                "guard_error": error}
+    if not isinstance(policy, dict) or not policy.get("allow"):
+        reason = (policy or {}).get("reason", "guard_denied") if isinstance(
+            policy, dict) else "guard_denied"
+        try:
+            log_mod.audit(log_file, "report.webhook_blocked", level="warning",
+                          url=_safe_url(url), reason=reason,
+                          data_class=(policy or {}).get(
+                              "data_class", resolved_class)
+                          if isinstance(policy, dict) else resolved_class,
+                          mode="data_policy")
+        except OSError:
+            pass
+        return {"status": "blocked", "blocked": True, "allow": False,
+                "decision": "deny", "reason": reason,
+                "url": _safe_url(url), "data_class": resolved_class,
+                "policy": policy if isinstance(policy, dict) else {}}
     import urllib.request
     req = urllib.request.Request(
         url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),

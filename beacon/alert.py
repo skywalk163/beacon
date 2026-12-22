@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+from . import data_policy as data_policy_mod
 from . import log as log_mod
 
 DEFAULT_ALERTS_PATH = "alerts.jsonl"
@@ -132,6 +133,47 @@ def _secret_values() -> list[str]:
         if ("TOKEN" in upper or "SECRET" in upper) and len(str(value)) >= 6:
             values.append(str(value))
     return values
+
+
+
+_DEFAULT_EGRESS_ACTOR = {
+    "id": "beacon-egress", "org": "default", "team": "default",
+    "position": "owner"}
+
+
+def _resolve_egress_actor(actor=None):
+    """外发守卫主体：显式参数 > BEACON_EGRESS_ACTOR（JSON/成员 id）> 系统 owner。"""
+    if isinstance(actor, dict) and actor:
+        return dict(actor)
+    if isinstance(actor, str) and actor.strip():
+        return actor.strip()
+    raw = str(os.environ.get("BEACON_EGRESS_ACTOR") or "").strip()
+    if raw:
+        if raw.startswith("{"):
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    return loaded
+            except ValueError:
+                pass
+        return raw
+    return dict(_DEFAULT_EGRESS_ACTOR)
+
+
+def _resolve_data_class(explicit=None, env_key: str = "",
+                        payload=None) -> str:
+    """数据分级：显式参数 > 路径专属 env > 全局 env > 载荷标记 > internal。"""
+    for candidate in (explicit, os.environ.get(env_key) if env_key else None,
+                      os.environ.get("BEACON_EGRESS_DATA_CLASS")):
+        if candidate not in (None, ""):
+            return str(candidate)
+    if isinstance(payload, dict):
+        for marker in (payload.get("data_class"),
+                       (payload.get("details") or {}).get("data_class")
+                       if isinstance(payload.get("details"), dict) else None):
+            if marker not in (None, ""):
+                return str(marker)
+    return "internal"
 
 
 def _sanitize(text: str, token: str = "", url: str = "") -> str:
@@ -457,7 +499,10 @@ def send_alert(level: str, title: str, message: str = "", *,
                idempotency_key: str = "",
                dedup_window_minutes: int = DEFAULT_DEDUP_WINDOW_MINUTES,
                root: str | Path | None = None,
-               now=None) -> dict:
+               now=None,
+               data_class: str | None = None,
+               actor=None,
+               egress_config: dict | None = None) -> dict:
     """发一条告警：本地 JSONL + 审计日志 + 可选 webhook；绝不抛异常。
 
     返回 ``{"alert", "local_ok", "local_error", "webhook", "deduped"}``。
@@ -534,95 +579,143 @@ def send_alert(level: str, title: str, message: str = "", *,
     if url:
         provider = _normalize_provider(webhook_provider, url)
         payload = build_webhook_payload(record, provider, token=token)
-        body_text = _scrub_body(
-            json.dumps(payload, ensure_ascii=False), token=token, url=url)
-        body_bytes = body_text.encode("utf-8")
-        headers = {"Content-Type": "application/json; charset=utf-8"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        max_attempts = max(1, int(webhook_max_attempts or 1))
-        backoff = max(0.0, float(webhook_retry_backoff or 0.0))
-        open_fn = opener or urllib.request.urlopen
-        last_error = ""
-        last_code = None
-        last_http_status = None
-        parsed: dict = {}
-        attempts = 0
-        for attempt in range(1, max_attempts + 1):
-            attempts = attempt
-            attempt_status = None
+        resolved_class = _resolve_data_class(
+            data_class, "BEACON_ALERT_DATA_CLASS", record)
+        resolved_actor = _resolve_egress_actor(actor)
+        policy = None
+        guard_error = ""
+        try:
+            policy = data_policy_mod.guard_webhook(
+                url, resolved_class, resolved_actor, config=egress_config,
+                log_file=log_file)
+        except Exception as exc:  # noqa: BLE001 - 守卫失败不抛、失败闭合拒发
+            guard_error = _sanitize(f"{type(exc).__name__}: {exc}",
+                                    token, url)
             try:
-                req = urllib.request.Request(url, data=body_bytes,
-                                             headers=headers, method="POST")
-                with open_fn(req, timeout=10) as resp:
-                    attempt_status = getattr(resp, "status", None)
-                    if attempt_status is None:
-                        getcode = getattr(resp, "getcode", None)
-                        attempt_status = (getcode()
-                                          if callable(getcode) else None)
-                    read = getattr(resp, "read", None)
-                    raw = (read().decode("utf-8", errors="replace")
-                           if callable(read) else "")
-                parsed = _parse_response_body(raw)
-                if attempt_status is not None and int(attempt_status) >= 400:
-                    last_http_status = attempt_status
-                    raise RuntimeError(f"HTTP {attempt_status}")
-                provider_error = _provider_response_error(provider, parsed)
-                if provider_error:
-                    last_http_status = attempt_status
-                    raise RuntimeError(provider_error)
-                parsed.setdefault("status", "sent")
-                last_http_status = attempt_status
-                last_error = ""
-                break
-            except Exception as exc:  # noqa: BLE001 - 告警通道失败绝不抛
-                code = getattr(exc, "code", None)
-                last_code = code if code is not None else last_code
-                if code is not None and attempt_status is None:
-                    attempt_status = code
-                last_http_status = attempt_status if attempt_status is not None \
-                    else last_http_status
-                last_error = _sanitize(
-                    f"{type(exc).__name__}: {exc}", token, url)
-                if attempt < max_attempts:
-                    if backoff:
-                        time.sleep(backoff * (2 ** (attempt - 1)))
-                    try:
-                        log_mod.audit(log_file, "alert.webhook_retry",
-                                      level="warning", url=_safe_url(url),
-                                      provider=provider, attempt=attempt,
-                                      status=code, error=last_error)
-                    except OSError:
-                        pass
-        if not last_error:
-            webhook_result = dict(parsed)
-            webhook_result.setdefault("status", "sent")
-            webhook_result["provider"] = provider
-            webhook_result["attempts"] = attempts
-            if last_http_status is not None:
-                webhook_result["http_status"] = last_http_status
-            try:
-                log_mod.audit(log_file, "alert.webhook_sent",
-                              url=_safe_url(url), provider=provider,
-                              status=webhook_result.get("status"),
-                              http_status=last_http_status,
-                              attempts=attempts)
+                log_mod.audit(log_file, "alert.egress_guard_failed",
+                              level="error", url=_safe_url(url),
+                              error=guard_error)
             except OSError:
                 pass
+        allowed = (isinstance(policy, dict) and bool(policy.get("allow"))
+                   and not guard_error)
+        if guard_error:
+            webhook_result = {
+                "status": "blocked", "blocked": True, "allow": False,
+                "decision": "deny", "reason": "guard_failed",
+                "url": _safe_url(url), "provider": provider,
+                "data_class": resolved_class, "guard_error": guard_error,
+            }
+        elif not allowed:
+            reason = (policy or {}).get("reason", "guard_denied") if isinstance(
+                policy, dict) else "guard_denied"
+            try:
+                log_mod.audit(log_file, "alert.webhook_blocked",
+                              level="warning", url=_safe_url(url),
+                              provider=provider, reason=reason,
+                              data_class=(policy or {}).get(
+                                  "data_class", resolved_class)
+                              if isinstance(policy, dict) else resolved_class,
+                              mode="data_policy")
+            except OSError:
+                pass
+            webhook_result = {
+                "status": "blocked", "blocked": True, "allow": False,
+                "decision": "deny", "reason": reason,
+                "url": _safe_url(url), "provider": provider,
+                "data_class": resolved_class,
+                "policy": policy if isinstance(policy, dict) else {},
+            }
         else:
-            webhook_result = {"status": "failed", "error": last_error,
-                              "code": last_code, "provider": provider,
-                              "attempts": attempts}
-            if last_http_status is not None:
-                webhook_result["http_status"] = last_http_status
-            try:
-                log_mod.audit(log_file, "alert.webhook_failed", level="error",
-                              url=_safe_url(url), provider=provider,
-                              status=last_code,
-                              http_status=last_http_status,
-                              attempts=attempts, error=last_error)
-            except OSError:
-                pass
+            body_text = _scrub_body(
+                json.dumps(payload, ensure_ascii=False), token=token, url=url)
+            body_bytes = body_text.encode("utf-8")
+            headers = {"Content-Type": "application/json; charset=utf-8"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            max_attempts = max(1, int(webhook_max_attempts or 1))
+            backoff = max(0.0, float(webhook_retry_backoff or 0.0))
+            open_fn = opener or urllib.request.urlopen
+            last_error = ""
+            last_code = None
+            last_http_status = None
+            parsed: dict = {}
+            attempts = 0
+            for attempt in range(1, max_attempts + 1):
+                attempts = attempt
+                attempt_status = None
+                try:
+                    req = urllib.request.Request(url, data=body_bytes,
+                                                 headers=headers, method="POST")
+                    with open_fn(req, timeout=10) as resp:
+                        attempt_status = getattr(resp, "status", None)
+                        if attempt_status is None:
+                            getcode = getattr(resp, "getcode", None)
+                            attempt_status = (getcode()
+                                              if callable(getcode) else None)
+                        read = getattr(resp, "read", None)
+                        raw = (read().decode("utf-8", errors="replace")
+                               if callable(read) else "")
+                    parsed = _parse_response_body(raw)
+                    if attempt_status is not None and int(attempt_status) >= 400:
+                        last_http_status = attempt_status
+                        raise RuntimeError(f"HTTP {attempt_status}")
+                    provider_error = _provider_response_error(provider, parsed)
+                    if provider_error:
+                        last_http_status = attempt_status
+                        raise RuntimeError(provider_error)
+                    parsed.setdefault("status", "sent")
+                    last_http_status = attempt_status
+                    last_error = ""
+                    break
+                except Exception as exc:  # noqa: BLE001 - 告警通道失败绝不抛
+                    code = getattr(exc, "code", None)
+                    last_code = code if code is not None else last_code
+                    if code is not None and attempt_status is None:
+                        attempt_status = code
+                    last_http_status = attempt_status if attempt_status is not None \
+                        else last_http_status
+                    last_error = _sanitize(
+                        f"{type(exc).__name__}: {exc}", token, url)
+                    if attempt < max_attempts:
+                        if backoff:
+                            time.sleep(backoff * (2 ** (attempt - 1)))
+                        try:
+                            log_mod.audit(log_file, "alert.webhook_retry",
+                                          level="warning", url=_safe_url(url),
+                                          provider=provider, attempt=attempt,
+                                          status=code, error=last_error)
+                        except OSError:
+                            pass
+            if not last_error:
+                webhook_result = dict(parsed)
+                webhook_result.setdefault("status", "sent")
+                webhook_result["provider"] = provider
+                webhook_result["attempts"] = attempts
+                if last_http_status is not None:
+                    webhook_result["http_status"] = last_http_status
+                try:
+                    log_mod.audit(log_file, "alert.webhook_sent",
+                                  url=_safe_url(url), provider=provider,
+                                  status=webhook_result.get("status"),
+                                  http_status=last_http_status,
+                                  attempts=attempts)
+                except OSError:
+                    pass
+            else:
+                webhook_result = {"status": "failed", "error": last_error,
+                                  "code": last_code, "provider": provider,
+                                  "attempts": attempts}
+                if last_http_status is not None:
+                    webhook_result["http_status"] = last_http_status
+                try:
+                    log_mod.audit(log_file, "alert.webhook_failed", level="error",
+                                  url=_safe_url(url), provider=provider,
+                                  status=last_code,
+                                  http_status=last_http_status,
+                                  attempts=attempts, error=last_error)
+                except OSError:
+                    pass
     return {"alert": record, "local_ok": local_ok,
             "local_error": local_error, "webhook": webhook_result,
             "deduped": False}
