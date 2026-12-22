@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import data_policy as data_policy_mod
 from . import goals as goals_mod
 from . import log as log_mod
 
@@ -404,6 +405,45 @@ def _redact_text(text) -> str:
     return s[:500]
 
 
+
+_DEFAULT_EGRESS_ACTOR = {
+    "id": "beacon-egress", "org": "default", "team": "default",
+    "position": "owner"}
+
+
+def _resolve_egress_actor(actor=None):
+    """外发守卫主体：显式参数 > BEACON_EGRESS_ACTOR（JSON/成员 id）> 系统 owner。"""
+    if isinstance(actor, dict) and actor:
+        return dict(actor)
+    if isinstance(actor, str) and actor.strip():
+        return actor.strip()
+    raw = str(os.environ.get("BEACON_EGRESS_ACTOR") or "").strip()
+    if raw:
+        if raw.startswith("{"):
+            try:
+                loaded = json.loads(raw)
+                if isinstance(loaded, dict):
+                    return loaded
+            except ValueError:
+                pass
+        return raw
+    return dict(_DEFAULT_EGRESS_ACTOR)
+
+
+def _resolve_data_class(explicit=None, env_key: str = "",
+                        payload=None) -> str:
+    """数据分级：显式参数 > 路径专属 env > 全局 env > 载荷标记 > internal。"""
+    for candidate in (explicit, os.environ.get(env_key) if env_key else None,
+                      os.environ.get("BEACON_EGRESS_DATA_CLASS")):
+        if candidate not in (None, ""):
+            return str(candidate)
+    if isinstance(payload, dict):
+        marker = payload.get("data_class")
+        if marker not in (None, ""):
+            return str(marker)
+    return "internal"
+
+
 def _safe_url(url: str) -> str:
     try:
         parts = urlsplit(str(url or ""))
@@ -689,7 +729,10 @@ def publish_beacon_state(root: str | Path, state: dict | None = None, *,
                          log_file: str | Path | None = None,
                          now: datetime | None = None,
                          hive_dir: str | Path | None = None,
-                         retry_ms: int = RETRY_MS) -> dict:
+                         retry_ms: int = RETRY_MS,
+                         data_class: str | None = None,
+                         actor=None,
+                         egress_config: dict | None = None) -> dict:
     """把灯台状态发布到看板可见处。
 
     默认（hiveteam 看板没有 summary 写端点）：落到 reports/beacon_live.json +
@@ -719,36 +762,80 @@ def publish_beacon_state(root: str | Path, state: dict | None = None, *,
 
     http_result = None
     mode = "file"
+    audit_log = Path(log_file) if log_file else root_path / "beacon.log"
     target = str(push_url if push_url is not None else
                  os.environ.get("BEACON_DASHBOARD_PUSH_URL", "") or "").strip()
     if target:
-        token = str(push_token if push_token is not None else
-                    os.environ.get("BEACON_DASHBOARD_PUSH_TOKEN", "") or "")
-        body = json.dumps({"summary": merged, "beacon": safe_state},
-                          ensure_ascii=False).encode("utf-8")
-        if token:
-            body = body.replace(token.encode("utf-8"), b"***")
-        headers = {"Content-Type": "application/json; charset=utf-8"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
+        resolved_class = _resolve_data_class(
+            data_class, "BEACON_DASHBOARD_DATA_CLASS", safe_state)
+        resolved_actor = _resolve_egress_actor(actor)
+        policy = None
+        guard_error = ""
         try:
-            posted = _post_json(target, body, headers, opener=opener)
-            status_code = posted.get("http_status")
-            if status_code is not None and int(status_code) >= 400:
-                raise RuntimeError(f"HTTP {status_code}")
-            http_result = {"status": "sent", "http_status": status_code,
-                           "url": _safe_url(target)}
-            mode = "http"
-        except Exception as exc:  # noqa: BLE001 - 推流失败仍保留文件通道
-            err_code = getattr(exc, "code", None)
+            policy = data_policy_mod.guard_dashboard_push(
+                target, resolved_class, resolved_actor, config=egress_config,
+                log_file=audit_log)
+        except Exception as exc:  # noqa: BLE001 - 守卫失败不抛、失败闭合拒发
+            guard_error = _redact_text(f"{type(exc).__name__}: {exc}")
+            try:
+                log_mod.audit(audit_log, "dashboard.egress_guard_failed",
+                              level="error", url=_safe_url(target),
+                              error=guard_error)
+            except OSError:
+                pass
+        allowed = (isinstance(policy, dict) and bool(policy.get("allow"))
+                   and not guard_error)
+        if not allowed:
+            reason = ("guard_failed" if guard_error else
+                      ((policy or {}).get("reason", "guard_denied")
+                       if isinstance(policy, dict) else "guard_denied"))
+            try:
+                log_mod.audit(
+                    audit_log, "dashboard.push_blocked", level="warning",
+                    url=_safe_url(target), reason=reason,
+                    data_class=(policy or {}).get(
+                        "data_class", resolved_class)
+                    if isinstance(policy, dict) else resolved_class,
+                    mode="data_policy", file_fallback=True)
+            except OSError:
+                pass
             http_result = {
-                "status": "failed",
-                "error": _redact_text(f"{type(exc).__name__}: {exc}"),
-                "code": err_code,
-                "http_status": err_code,
-                "url": _safe_url(target),
+                "status": "blocked", "blocked": True, "allow": False,
+                "decision": "deny", "reason": reason,
+                "url": _safe_url(target), "data_class": resolved_class,
+                "policy": policy if isinstance(policy, dict) else {},
             }
+            if guard_error:
+                http_result["guard_error"] = guard_error
             mode = "file_fallback"
+        else:
+            token = str(push_token if push_token is not None else
+                        os.environ.get("BEACON_DASHBOARD_PUSH_TOKEN", "") or "")
+            body = json.dumps({"summary": merged, "beacon": safe_state},
+                              ensure_ascii=False).encode("utf-8")
+            if token:
+                body = body.replace(token.encode("utf-8"), b"***")
+            headers = {"Content-Type": "application/json; charset=utf-8"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            try:
+                posted = _post_json(target, body, headers, opener=opener)
+                status_code = posted.get("http_status")
+                if status_code is not None and int(status_code) >= 400:
+                    raise RuntimeError(f"HTTP {status_code}")
+                http_result = {"status": "sent", "http_status": status_code,
+                               "url": _safe_url(target)}
+                mode = "http"
+            except Exception as exc:  # noqa: BLE001 - 推流失败仍保留文件通道
+                err_code = getattr(exc, "code", None)
+                http_result = {
+                    "status": "failed",
+                    "error": _redact_text(f"{type(exc).__name__}: {exc}"),
+                    "code": err_code,
+                    "http_status": err_code,
+                    "url": _safe_url(target),
+                }
+                mode = "file_fallback"
     result = {
         "ok": True,
         "mode": mode,
