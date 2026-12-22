@@ -66,6 +66,9 @@ def _env() -> dict[str, str]:
         "BEACON_PYTHON": sys.executable,
         "BEACON_RUN_DATE": time.strftime("%Y-%m-%d"),
         "BEACON_VERIFY": "1",
+        # T-1167：分钟级模拟走 cycle 门禁（无新卡夜+mock trace 特例），
+        # 夜跑模式（默认 night）判据逐字不变。
+        "BEACON_RUN_MODE": "cycle",
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
     })
@@ -139,7 +142,7 @@ def main() -> int:
 
     result["elapsed_s"] = round(time.time() - started, 1)
     # 归档：本夜产物是否齐全（贴近现实的"闭环证据"）
-    night = DATA / "reports" / time.strftime("%Y-%m-%d")
+    night = DATA / "reports" / f"night-{time.strftime('%Y-%m-%d')}"
     if night.exists():
         expected = ("preflight.json", "run_night.json", "beacon.log")
         result["artifacts"] = {f: (night / f).stat().st_size
