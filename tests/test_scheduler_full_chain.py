@@ -161,6 +161,7 @@ esac
 def _write_fake_python(tmp_path: Path) -> Path:
     path = tmp_path / "fake_python.sh"
     path.write_bytes(FAKE_PY_SH.replace("\r\n", "\n").encode("utf-8"))
+    path.chmod(0o755)
     return path
 
 
