@@ -18,6 +18,36 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import security_scan as scan  # noqa: E402
 from beacon import alert as alert_mod  # noqa: E402
+
+
+def _with_test_egress_whitelist(fn, prefixes):
+    """测试专用：在真实白名单基础上追加测试接收端前缀（仍走真实 data_policy 守卫）。"""
+    from beacon import data_policy as _dp
+
+    original = _dp.load_data_residency_config
+
+    def _load(path=None, root=None):
+        cfg = dict(original(path=path, root=root))
+        entries = list(cfg.get("whitelist") or [])
+        entries.append({
+            "id": "test-local-receiver", "kind": "webhook",
+            "approved": True, "hosts": [], "urls": [],
+            "prefixes": [
+        'https://open.feishu.cn/open-apis/bot/v2/hook/SYNTHETICHOOKSECRET123456'
+            ],
+            "allows": ["public", "internal"],
+        })
+        cfg["whitelist"] = entries
+        return cfg
+
+    fn.setattr(_dp, "load_data_residency_config", _load)
+
+
+@pytest.fixture(autouse=True)
+def _allow_test_egress_targets(monkeypatch):
+    _with_test_egress_whitelist(monkeypatch, [
+        'https://open.feishu.cn/open-apis/bot/v2/hook/SYNTHETICHOOKSECRET123456'
+    ])
 from beacon import audit as audit_mod  # noqa: E402
 from beacon import circuit_breaker as cb_mod  # noqa: E402
 from beacon import log as log_mod  # noqa: E402
