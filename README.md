@@ -7,6 +7,8 @@
 
 **核心命题**：你不在的时候，公司是否还在运转？灯台用真机夜跑给出了答案——定时器自动触发、领 5 卡、完 5 张、零人工干预。
 
+![灯台 Beacon 三步上手：定目标 → 只读演练 → 夜跑·晨报](docs/images/beacon-quickstart.gif)
+
 ## 发布信息 · 三远端公开仓库
 
 | 平台 | 仓库地址 | 说明 |
@@ -43,6 +45,7 @@
 | 汇报器 | 实时状态走看板 SSE，阶段结果走晨间日报（文件 + webhook 双通道） |
 | 账本与成本 | 三级预算影子（目标/团队/agent），成本归属到卡，晨报带成本列 |
 | 安全治理 | 审批哈希链、岗位权限矩阵、租户隔离、密钥零泄漏扫描、越界审计、熔断快照 |
+| Web 控制台 | 八视图（总览 / 目标 / 审批 / 派活 / 卡片 / 知识 / 夜跑 / 合规）统筹全局；本地登录（`BEACON_CONSOLE_TOKENS` 或 `config/org.yaml` 成员），只绑 `127.0.0.1`，不对外暴露 |
 
 ## 三、快速开始
 
@@ -65,9 +68,13 @@ python -m beacon.cli preflight
 
 # 6. 跑一次真实编排（需配置 hive / lightharness / lightmem）
 python -m beacon.cli run-night
+
+# 7. 启动 Web 控制台（本地浏览器里看全局、审草稿、派活）
+python -m beacon.webui --host 127.0.0.1 --port 8080
+# 浏览器打开 http://127.0.0.1:8080/console ，用本地 Token 或 org.yaml 成员登录
 ```
 
-> 完整安装与配置见 [安装文档](docs/installation.md)；生产值守见 [runbook](docs/runbook.md)。
+> 完整安装与配置见 [安装文档](docs/installation.md)；生产值守见 [runbook](docs/runbook.md)；控制台登录、权限与八视图见 [控制台文档](docs/console.md)。
 
 ## 四、目录结构
 
@@ -89,8 +96,9 @@ beacon/
     approval_chain.py     审批哈希链
     compliance.py         合规驾驶舱数据聚合
     console_auth.py / webui.py   控制台身份与轻量 Web 入口
+    webui/                控制台前端静态资源（app.js / index.html / style.css / views 八视图）
     app_contract.py / workflow_contract.py / plugin_contract.py   V13 预设计契约
-  scripts/                安装、值守、验收、审计脚本
+  scripts/                安装、值守、验收、审计脚本（含 live_console_smoke.py 控制台 HTTP 冒烟）
   docs/                   安装 / 运维 / 安全 / 质量 / 备份文档
   tests/                  1031 个用例（Windows / macOS / FreeBSD 多平台实测）
   config/                 配置示例（示例文件，密钥不进仓）
@@ -105,16 +113,21 @@ beacon/
 ## 六、验证与质量
 
 ```bash
-python -m pytest -q                       # 全量回归（1031 passed / 1 skipped）
+python -m pytest -q                       # 全量回归（1104 passed / 1 skipped）
 python scripts/security_scan.py --root .  # 密钥零泄漏扫描
 python scripts/audit_realistic.py         # 贴近现实的自动化验收（真实 CLI / 产物 / 接线）
+python scripts/simulate_cycle.py --json reports/simulate_cycle.json  # 分钟级全链路模拟（约 25 秒）
 ```
+
+**分钟级模拟**：不等夜跑、不按天计——白天随时跑一次完整无人值守闭环（起本地 mock LLM → preflight → 完整夜跑链路 → verify 门禁 → 清理），约 25 秒给出 `ok / gate_ok / artifacts_ok` 三结论。详见 [分钟级模拟文档](docs/simulate-cycle.md)。
 
 质量纪律：**判据先行 + 故意改坏必须红 + 多平台同用例 + 全量红逐条归因**。详见 [质量文档](docs/quality.md)。
 
 ## 七、文档索引
 
 - [安装文档](docs/installation.md)——从零到跑通
+- [分钟级模拟](docs/simulate-cycle.md)——白天随时跑的无人值守闭环验收（25 秒）
+- [控制台文档](docs/console.md)——Web 控制台八视图、登录、权限与发布到 hive
 - [OPC 与小型公司场景](docs/opc-small-company.md)——真实落地用法
 - [案例集](docs/cases.md)——从无人值守到共脑进化
 - [runbook](docs/runbook.md)——生产值守 SOP
