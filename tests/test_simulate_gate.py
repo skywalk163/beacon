@@ -304,6 +304,20 @@ def test_run_night_sh_mode_passthrough_contract():
     # cycle 模式无 trace 也要跑 verify_nogateway（由验收器判定是否 mock 特例）
     assert '[ -f "$REPORT_DIR/service_requests.jsonl" ] || [ "$RUN_MODE" = "cycle" ]' in text
 
-    cp = subprocess.run(["sh", "-n", str(script)], capture_output=True,
-                        text=True, timeout=30)
-    assert cp.returncode == 0, cp.stderr
+    # Windows 无裸 sh：用与 simulate_cycle 相同的 sh.exe 发现逻辑；
+    # 找不到则跳过语法检查（上面的静态文本判据已覆盖核心契约）。
+    import os
+    import shutil
+    sh = None
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(key)
+        if base:
+            candidate = Path(base) / "Git" / "bin" / "sh.exe"
+            if candidate.is_file():
+                sh = str(candidate)
+                break
+    sh = sh or shutil.which("sh") or shutil.which("sh.exe")
+    if sh:
+        cp = subprocess.run([sh, "-n", str(script)], capture_output=True,
+                            text=True, timeout=30)
+        assert cp.returncode == 0, cp.stderr
