@@ -113,16 +113,20 @@ beacon/
 ## 六、验证与质量
 
 ```bash
-python -m pytest -q                       # 全量回归（1031 passed / 1 skipped）
+python -m pytest -q                       # 全量回归（1104 passed / 1 skipped）
 python scripts/security_scan.py --root .  # 密钥零泄漏扫描
 python scripts/audit_realistic.py         # 贴近现实的自动化验收（真实 CLI / 产物 / 接线）
+python scripts/simulate_cycle.py --json reports/simulate_cycle.json  # 分钟级全链路模拟（约 25 秒）
 ```
+
+**分钟级模拟**：不等夜跑、不按天计——白天随时跑一次完整无人值守闭环（起本地 mock LLM → preflight → 完整夜跑链路 → verify 门禁 → 清理），约 25 秒给出 `ok / gate_ok / artifacts_ok` 三结论。详见 [分钟级模拟文档](docs/simulate-cycle.md)。
 
 质量纪律：**判据先行 + 故意改坏必须红 + 多平台同用例 + 全量红逐条归因**。详见 [质量文档](docs/quality.md)。
 
 ## 七、文档索引
 
 - [安装文档](docs/installation.md)——从零到跑通
+- [分钟级模拟](docs/simulate-cycle.md)——白天随时跑的无人值守闭环验收（25 秒）
 - [控制台文档](docs/console.md)——Web 控制台八视图、登录、权限与发布到 hive
 - [OPC 与小型公司场景](docs/opc-small-company.md)——真实落地用法
 - [案例集](docs/cases.md)——从无人值守到共脑进化
