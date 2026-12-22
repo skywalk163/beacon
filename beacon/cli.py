@@ -28,9 +28,17 @@ from . import paths as paths_mod
 from . import preflight as preflight_mod
 
 
+def _data_root() -> Path:
+    """相对路径配置的基准根：BEACON_DATA_ROOT（非空时）否则仓库根（T-1165）。"""
+    env_root = str(os.environ.get("BEACON_DATA_ROOT") or "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    return Path(__file__).resolve().parent.parent
+
+
 def _resolve_paths(config: dict) -> dict:
-    """把相对路径配置解析为（相对仓库根）路径。"""
-    root = Path(__file__).resolve().parent.parent
+    """把相对路径配置解析为（相对数据根）路径。"""
+    root = _data_root()
     return {
         "goals_dir": (root / config["goals_dir"])
         if not Path(config["goals_dir"]).is_absolute()
