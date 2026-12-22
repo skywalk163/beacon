@@ -412,7 +412,13 @@ def _normalize_result(result: dict, root: Path) -> dict:
     if isinstance(data.get("closer"), dict):
         data["closer"].pop("strategy", None)
     text = json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
-    return json.loads(text.replace(str(root), "<ROOT>"))
+    # Windows 路径经 json.dumps 后反斜杠被转义（C:\\...），直接 replace(str(root))
+    # 匹配不到；用 json.dumps 取转义后的字符串再替换。POSIX 格式也一并归一化。
+    escaped = json.dumps(str(root), ensure_ascii=False)[1:-1]
+    text = text.replace(escaped, "<ROOT>")
+    text = text.replace(str(root), "<ROOT>")
+    text = text.replace(root.as_posix(), "<ROOT>")
+    return json.loads(text)
 
 
 def test_no_workflow_result_matches_v10_baseline(tmp_path):
