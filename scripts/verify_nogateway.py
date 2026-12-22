@@ -62,6 +62,12 @@ LLM_GATEWAY_SERVICE = "llm_gateway"
 LLM_GATEWAY_URL_ENV = "BEACON_LLM_URL"
 LLM_GATEWAY_DEFAULT_PORT = 8326
 
+# T-1167：分钟级模拟 cycle 模式下，若配置 llm_url 指向本地 mock（18099），
+# 允许缺 service_requests.jsonl（mock 联调无真实网关可验）。
+# 标准夜跑（night，默认）或真网关配置仍要求 trace，不满足必判红。
+MOCK_LLM_PORT = 18099
+RUN_MODES = ("night", "cycle")
+
 HARNESS_NATIVE_HEADERS = {"x-auth-token"}
 LIGHTMEM_NATIVE_PAYLOAD_KEYS = {
     "tenant_id", "user_id", "memory_kind", "fact", "visibility",
@@ -452,13 +458,55 @@ def _scan_gateway_ports(root: Path) -> list[str]:
     return reasons
 
 
+def _yaml_llm_url(path: Path) -> str:
+    """从 beacon.yaml 简单读取顶层 llm_url（不做完整 YAML 解析）。"""
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except OSError:
+        return ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        if key.strip() == "llm_url":
+            return value.strip().strip("\"'")
+    return ""
+
+
+def _is_mock_llm_url(url: str) -> bool:
+    return _url_port(str(url or "").strip()) == MOCK_LLM_PORT
+
+
+def _mock_gateway_url(root: Path | None = None) -> str:
+    """查找指向 mock（18099）的 llm_url：BEACON_CONFIG > <root>/config > 仓库 config > env。"""
+    candidates: list[Path] = []
+    cfg_env = str(os.environ.get("BEACON_CONFIG") or "").strip()
+    if cfg_env:
+        candidates.append(Path(cfg_env))
+    if root is not None:
+        candidates.append(Path(root) / "config" / "beacon.yaml")
+    candidates.append(SCRIPT_DIR.parent / "config" / "beacon.yaml")
+    for path in candidates:
+        url = _yaml_llm_url(path)
+        if _is_mock_llm_url(url):
+            return url
+    env_url = str(os.environ.get(LLM_GATEWAY_URL_ENV) or "").strip()
+    if _is_mock_llm_url(env_url):
+        return env_url
+    return ""
+
+
 def verify_nogateway(night_dir: str | Path, *,
                      min_claimed: int = p0_mod.MIN_CLAIMED,
-                     min_done: int = p0_mod.MIN_DONE) -> dict:
+                     min_done: int = p0_mod.MIN_DONE,
+                     mode: str = "night") -> dict:
     """P0 门禁 + 零网关判定，返回结构化验收结论。"""
+    if mode not in RUN_MODES:
+        raise ValueError(f"未知验收模式：{mode}")
     root = Path(night_dir)
     p0 = p0_mod.verify_night_run(
-        root, min_claimed=min_claimed, min_done=min_done)
+        root, min_claimed=min_claimed, min_done=min_done, mode=mode)
 
     ng_reasons: list[str] = []
     preflight_check = _check_preflight_targets(root)
@@ -471,6 +519,15 @@ def verify_nogateway(night_dir: str | Path, *,
 
     trace_check = _check_request_trace(
         root, llm_url=llm_url, harness_fallback_ok=harness_fallback_ok)
+    mock_trace_skipped = False
+    mock_url = ""
+    if mode == "cycle" and not trace_check["present"]:
+        mock_url = _mock_gateway_url(root)
+        if mock_url:
+            mock_trace_skipped = True
+            trace_check["reasons"] = [
+                r for r in (trace_check.get("reasons") or [])
+                if r != "nogateway:request_trace_missing"]
     ng_reasons.extend(trace_check["reasons"])
 
     gateway_used = _check_gateway_used(root)
@@ -491,6 +548,8 @@ def verify_nogateway(night_dir: str | Path, *,
     checks["nogateway_ok"] = ng_ok
     return {
         "ok": ok,
+        "mode": mode,
+        "mock_trace_skipped": mock_trace_skipped,
         "night_dir": str(root),
         "min_claimed": min_claimed,
         "min_done": min_done,
@@ -519,6 +578,8 @@ def verify_nogateway(night_dir: str | Path, *,
                 "lightmem_requests": trace_check["lightmem_requests"],
                 "llm_gateway_requests": trace_check["llm_gateway_requests"],
                 "llm_gateway_legal": trace_check["llm_gateway_legal"],
+                "mock_skipped": mock_trace_skipped,
+                "mock_llm_url": mock_url,
             },
             # T-1040：网关兜底段——model / 可达 / 请求条数（密钥值绝不入报告）
             "fallback": {
@@ -568,6 +629,9 @@ def format_result(result: dict) -> str:
             f"失败 {daily.get('failed')} 张")
     zh = result.get("zero_human") or {}
     lines.append(f"  零人工：{'是' if zh.get('ok') else '否'}")
+    if result.get("mock_trace_skipped"):
+        lines.append("  模拟模式：llm_url 指向本地 mock（18099），"
+                     "无真实网关可验，跳过 service_requests 判据")
     # T-1040：llm_gateway 兜底段（model / 可达 / 请求条数）
     lg = ((ng.get("fallback") or {}).get("llm_gateway") or {})
     if lg.get("requests") or lg.get("harness_degraded"):
@@ -594,6 +658,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     parser.add_argument("--min-claimed", type=int, default=p0_mod.MIN_CLAIMED)
     parser.add_argument("--min-done", type=int, default=p0_mod.MIN_DONE)
+    parser.add_argument(
+        "--mode", choices=RUN_MODES, default="night",
+        help="验收模式：night=标准夜跑（默认）；cycle=分钟级模拟（mock 网关无 trace 可跳过）")
     args = parser.parse_args(argv)
     night_dir_raw = args.night_dir_opt or args.night_dir
     if not night_dir_raw:
@@ -609,7 +676,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"夜跑产物目录不存在：{root}", file=sys.stderr)
         return 2
     result = verify_nogateway(
-        root, min_claimed=args.min_claimed, min_done=args.min_done)
+        root, min_claimed=args.min_claimed, min_done=args.min_done,
+        mode=args.mode)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:

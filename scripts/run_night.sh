@@ -24,6 +24,8 @@
 #   BEACON_MAX_ITERATIONS / BEACON_MAX_HOURS / BEACON_INTERVAL
 #   BEACON_VERIFY       "1"（默认）时跑完调用 verify_night_run.py 生成结论；
 #                       存在 service_requests.jsonl 时再跑 verify_nogateway.py（T-0970）
+#   BEACON_RUN_MODE     "cycle"（T-1167 分钟级模拟）时给两个验收器透传 --mode cycle；
+#                       未设/其他值保持标准夜跑语义（不传 --mode）
 #   BEACON_CONFIG       可选：指向数据根内 beacon.yaml（避免误读代码仓配置）
 #   BEACON_LIGHTMEM_TOKEN / BEACON_HARNESS_TOKEN 等由调用方环境注入，脚本不打印
 #
@@ -43,6 +45,14 @@ MAX_ITERATIONS=${BEACON_MAX_ITERATIONS:-12}
 MAX_HOURS=${BEACON_MAX_HOURS:-}
 INTERVAL=${BEACON_INTERVAL:-}
 VERIFY=${BEACON_VERIFY:-1}
+# T-1167：分钟级模拟（cycle）由调用方 env BEACON_RUN_MODE=cycle 注入；
+# 只有该模式才给验收器透传 --mode cycle，标准夜跑语义逐字不变。
+RUN_MODE=${BEACON_RUN_MODE:-night}
+MODE_ARGS=""
+if [ "$RUN_MODE" = "cycle" ]; then
+  MODE_ARGS="--mode cycle"
+fi
+export RUN_MODE MODE_ARGS
 
 # T-1166 Windows 兼容：CODE_ROOT 在 Windows 是 POSIX 风格路径（G:/...），
 # Windows Python 的 PYTHONPATH 用分号分隔且不认 POSIX 盘符路径；优先用调用方
@@ -102,14 +112,14 @@ PREFLIGHT_JSON="$REPORT_DIR/preflight.json"
   > "$PREFLIGHT_JSON" 2> "$REPORT_DIR/preflight.err"
 PREFLIGHT_RC=$?
 if [ "$PREFLIGHT_RC" -ne 0 ]; then
-  echo "[run_night] preflight 未通过（rc=$PREFLIGHT_RC），拒绝启动夜跑。" >&2
+  echo "[run_night] preflight 未通过（rc=${PREFLIGHT_RC}），拒绝启动夜跑。" >&2
   if [ -s "$REPORT_DIR/preflight.err" ]; then
     cat "$REPORT_DIR/preflight.err" >&2
   fi
   # T-1019：无人值守时没人看 stderr，预检失败必须走告警通道留痕。
   "$PY" -m beacon.alert --level error \
     --title 'beacon preflight 未通过，夜跑未启动' \
-    --message "preflight rc=$PREFLIGHT_RC；详见 $PREFLIGHT_JSON" \
+    --message "preflight rc=${PREFLIGHT_RC}；详见 $PREFLIGHT_JSON" \
     --alerts-path "$DATA_ROOT/alerts.jsonl" \
     --log-file "$DATA_ROOT/beacon.log" > /dev/null 2>&1 || true
   exit "$PREFLIGHT_RC"
@@ -167,17 +177,17 @@ NOGATEWAY_RC=0
 VERIFY_UNAVAILABLE=""
 if [ "$VERIFY" = "1" ]; then
   if [ -f "$REPORT_DIR/hive_cards.json" ]; then
-    "$PY" "$SCRIPT_DIR/verify_night_run.py" "$REPORT_DIR" --json \
+    "$PY" "$SCRIPT_DIR/verify_night_run.py" "$REPORT_DIR" --json $MODE_ARGS \
       > "$REPORT_DIR/verify.json" 2> "$REPORT_DIR/verify.err"
     VERIFY_RC=$?
     [ -s "$REPORT_DIR/verify.err" ] && cat "$REPORT_DIR/verify.err" >&2
-    echo "[run_night] verify rc=$VERIFY_RC（见 $REPORT_DIR/verify.json）"
+    echo "[run_night] verify rc=${VERIFY_RC}（见 $REPORT_DIR/verify.json）"
   else
     VERIFY_UNAVAILABLE="hive_cards.json"
     echo "[run_night] verify 不可得：缺少 $REPORT_DIR/hive_cards.json" >&2
   fi
 else
-  echo "[run_night] BEACON_VERIFY=$VERIFY，跳过验收"
+  echo "[run_night] BEACON_VERIFY=${VERIFY}，跳过验收"
 fi
 
 if [ "$RUN_RC" -ne 0 ]; then
@@ -187,12 +197,12 @@ fi
 
 # 5) 零网关验收（T-0970）：P0 门禁 + 零网关判据，有 trace 证据时自动跑
 if [ "$VERIFY" = "1" ]; then
-  if [ -f "$REPORT_DIR/service_requests.jsonl" ]; then
-    "$PY" "$SCRIPT_DIR/verify_nogateway.py" "$REPORT_DIR" --json \
+  if [ -f "$REPORT_DIR/service_requests.jsonl" ] || [ "$RUN_MODE" = "cycle" ]; then
+    "$PY" "$SCRIPT_DIR/verify_nogateway.py" "$REPORT_DIR" --json $MODE_ARGS \
       > "$REPORT_DIR/verify_nogateway.json" 2> "$REPORT_DIR/verify_nogateway.err"
     NOGATEWAY_RC=$?
     [ -s "$REPORT_DIR/verify_nogateway.err" ] && cat "$REPORT_DIR/verify_nogateway.err" >&2
-    echo "[run_night] verify_nogateway rc=$NOGATEWAY_RC（见 $REPORT_DIR/verify_nogateway.json）"
+    echo "[run_night] verify_nogateway rc=${NOGATEWAY_RC}（见 $REPORT_DIR/verify_nogateway.json）"
   else
     [ -z "$VERIFY_UNAVAILABLE" ] && VERIFY_UNAVAILABLE="service_requests.jsonl"
     echo "[run_night] verify_nogateway 不可得：缺少 $REPORT_DIR/service_requests.jsonl" >&2
@@ -200,11 +210,11 @@ if [ "$VERIFY" = "1" ]; then
 fi
 
 if [ "$VERIFY_RC" -ne 0 ] || [ "$NOGATEWAY_RC" -ne 0 ]; then
-  echo "[run_night] 夜跑成功但验收未通过（verify rc=$VERIFY_RC，verify_nogateway rc=$NOGATEWAY_RC）" >&2
+  echo "[run_night] 夜跑成功但验收未通过（verify rc=${VERIFY_RC}，verify_nogateway rc=${NOGATEWAY_RC}）" >&2
   exit 20
 fi
 if [ -n "$VERIFY_UNAVAILABLE" ]; then
-  echo "[run_night] 夜跑成功但验收不可得（缺 $VERIFY_UNAVAILABLE）" >&2
+  echo "[run_night] 夜跑成功但验收不可得（缺 ${VERIFY_UNAVAILABLE}）" >&2
   exit 21
 fi
 echo "[run_night] 完成：$REPORT_DIR"

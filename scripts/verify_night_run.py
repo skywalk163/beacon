@@ -246,10 +246,35 @@ def _check_zero_human(audit: list[dict], auto_drafts: list[str],
     }
 
 
+def _stats_all_zero(run_night) -> bool:
+    """run_night.json.stats 三项全 0 且是合法 dict（T-1167 cycle 无新卡夜）。"""
+    if not isinstance(run_night, dict):
+        return False
+    stats = run_night.get("stats")
+    if not isinstance(stats, dict):
+        return False
+    for key in ("claimed", "done", "failed"):
+        try:
+            if int(stats.get(key, 0) or 0) != 0:
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def verify_night_run(night_dir: str | Path, *,
                      min_claimed: int = MIN_CLAIMED,
-                     min_done: int = MIN_DONE) -> dict:
-    """校验一个夜跑产物目录，返回结构化验收结论。"""
+                     min_done: int = MIN_DONE,
+                     mode: str = "night") -> dict:
+    """校验一个夜跑产物目录，返回结构化验收结论。
+
+    mode="night"（默认）保持标准夜跑门禁（晨报领/完须 ≥ min_claimed/min_done）；
+    mode="cycle"（T-1167 分钟级模拟 cycle）：仅当 run_night.json.stats 三项全 0
+    且 stop_reason=goals_done（无新卡夜）时，晨报门禁改为「晨报数字与 stats
+    一致（都是 0）」；其余证据判据不变。
+    """
+    if mode not in ("night", "cycle"):
+        raise ValueError(f"未知验收模式：{mode}")
     root = Path(night_dir)
     reasons: list[str] = []
 
@@ -365,6 +390,12 @@ def verify_night_run(night_dir: str | Path, *,
     m = DAILY_RE.search(daily_text)
     daily_info = {"present": bool(daily_text), "matched": bool(m)}
     daily_ok = False
+    cycle_no_card = (
+        mode == "cycle"
+        and _stats_all_zero(run_night)
+        and str((run_night or {}).get("stop_reason") or "") == "goals_done"
+    )
+    daily_info["cycle_no_card"] = bool(cycle_no_card)
     if m:
         daily_claimed, daily_done, daily_failed = map(int, m.groups())
         daily_info.update({
@@ -372,10 +403,26 @@ def verify_night_run(night_dir: str | Path, *,
             "done": daily_done,
             "failed": daily_failed,
         })
-        daily_ok = (daily_claimed >= min_claimed and daily_done >= min_done)
-        if not daily_ok:
-            reasons.append(
-                f"daily_gate_unmet:claimed={daily_claimed},done={daily_done}")
+        if cycle_no_card:
+            stats = (run_night or {}).get("stats") or {}
+            stats_claimed = int(stats.get("claimed", 0) or 0)
+            stats_done = int(stats.get("done", 0) or 0)
+            stats_failed = int(stats.get("failed", 0) or 0)
+            daily_ok = (
+                daily_claimed == stats_claimed
+                and daily_done == stats_done
+                and daily_failed == stats_failed
+            )
+            if not daily_ok:
+                reasons.append(
+                    "daily_stats_mismatch:"
+                    f"daily={daily_claimed}/{daily_done}/{daily_failed},"
+                    f"stats={stats_claimed}/{stats_done}/{stats_failed}")
+        else:
+            daily_ok = (daily_claimed >= min_claimed and daily_done >= min_done)
+            if not daily_ok:
+                reasons.append(
+                    f"daily_gate_unmet:claimed={daily_claimed},done={daily_done}")
     else:
         reasons.append("daily_line_missing")
 
@@ -416,6 +463,8 @@ def verify_night_run(night_dir: str | Path, *,
     ok = not reasons
     return {
         "ok": ok,
+        "mode": mode,
+        "cycle_no_card": bool(cycle_no_card),
         "night_dir": str(root),
         "min_claimed": min_claimed,
         "min_done": min_done,
@@ -471,6 +520,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
     parser.add_argument("--min-claimed", type=int, default=MIN_CLAIMED)
     parser.add_argument("--min-done", type=int, default=MIN_DONE)
+    parser.add_argument(
+        "--mode", choices=("night", "cycle"), default="night",
+        help="验收模式：night=标准夜跑门禁（默认）；cycle=分钟级模拟（无新卡夜放宽晨报门禁）")
     args = parser.parse_args(argv)
     root = Path(args.night_dir)
     if not root.exists() or not root.is_dir():
@@ -483,7 +535,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"夜跑产物目录不存在：{root}", file=sys.stderr)
         return 2
     result = verify_night_run(
-        root, min_claimed=args.min_claimed, min_done=args.min_done)
+        root, min_claimed=args.min_claimed, min_done=args.min_done,
+        mode=args.mode)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
