@@ -79,7 +79,7 @@ def _meter(tmp_path, tokens, cfg=None, **kw):
 def test_repo_budget_config_valid_shadow_default():
     cfg = bg.load_budget_config()
     assert cfg["valid"] is True and cfg["fallback"] is False
-    assert cfg["enforce"] is False                 # 默认影子模式
+    assert cfg["enforce"] is True                  # V14/T-1181 硬顶已开：仓库配置 enforce=true
     assert set(cfg["limits"]) == {"goal", "team", "agent"}
     assert cfg["alert_threshold"] == 0.8
     for dim in ("goal", "team", "agent"):
