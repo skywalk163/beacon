@@ -1,10 +1,11 @@
-# 灯台 Beacon · 三级预算配置（V11 · T-1077 影子模式）
+# 灯台 Beacon · 三级预算配置（V14 · T-1181 硬顶已开）
 # 三级预算：目标（goal）/ 团队（team）/ agent，单位 token（与账本 token 口径一致）。
-# enforce=false（默认，影子模式）：超限只告警（alerts.jsonl + beacon.log），
-# 不调用 circuit_breaker，不阻断任何执行；≥2 周校准期结束后由 V13/V14 决定是否
-# 切 enforce=true（硬顶）。
+# enforce=true（硬顶已开，超限熔断）：预算影子已完成校准，达到/超过预算上限时
+# 触发真实 circuit_breaker 熔断并保存含预算维度的现场快照 + critical 告警，
+# 不允许继续自动执行；未超限不熔断，告警阈值仍保留（80% warning）。
+# 如需退回影子模式，仅需把 enforce 改为 false（配置热加载，无硬编码）。
 version: 1
-enforce: false
+enforce: true
 unit: tokens
 
 # 告警阈值：用量达到预算的 80% 触发 warning；达到/超过 100% 触发超限 critical。

@@ -228,8 +228,56 @@ def _cumulative(entries: list[dict]) -> dict:
     return totals
 
 
-def _trip_breaker(circuit_breaker, reason: str, now=None) -> bool:
-    """enforce=true 超限时触发熔断：优先 CircuitBreaker._trip（立即熔断）。"""
+def _attach_budget_snapshot(circuit_breaker, details: dict) -> dict | None:
+    """把预算超限维度写进熔断快照与状态（快照必须可核对 goal/team/agent）。"""
+    if not isinstance(details, dict) or not details:
+        return None
+    state = getattr(circuit_breaker, "state", None)
+    if not isinstance(state, dict):
+        state = {}
+    snapshot_path = state.get("snapshot_path")
+    updated = None
+    if snapshot_path:
+        try:
+            snap_path = Path(str(snapshot_path))
+            payload = {}
+            if snap_path.is_file():
+                payload = json.loads(snap_path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                payload = {}
+            payload["budget"] = dict(details)
+            payload["budget_over_dimensions"] = list(
+                details.get("over_dimensions") or [])
+            payload["over_dimensions"] = list(
+                details.get("over_dimensions") or [])
+            snap_path.parent.mkdir(parents=True, exist_ok=True)
+            snap_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8")
+            updated = str(snap_path)
+        except (OSError, ValueError, TypeError):
+            updated = None
+    raw_state = getattr(circuit_breaker, "_state", None)
+    if isinstance(raw_state, dict):
+        try:
+            raw_state["budget"] = dict(details)
+            raw_state["budget_over_dimensions"] = list(
+                details.get("over_dimensions") or [])
+            save = getattr(circuit_breaker, "_save", None)
+            if callable(save):
+                save()
+        except Exception:  # noqa: BLE001 - 状态附加失败不影响已触发的熔断
+            pass
+    return updated
+
+
+def _trip_breaker(circuit_breaker, reason: str, now=None,
+                  details: dict | None = None) -> bool:
+    """enforce=true 超限时触发熔断：优先 CircuitBreaker._trip（立即熔断）。
+
+    ``details`` 为预算维度快照（goal/team/agent 的 used/limits/ratios 与
+    over_dimensions）；熔断成功后附加进快照与状态，便于审计核对。
+    """
     if circuit_breaker is None:
         return False
     try:
@@ -242,9 +290,11 @@ def _trip_breaker(circuit_breaker, reason: str, now=None) -> bool:
         else:
             return False
         state = getattr(circuit_breaker, "state", None)
-        if isinstance(state, dict):
-            return bool(state.get("open"))
-        return bool(getattr(circuit_breaker, "is_open", False))
+        tripped = (bool(state.get("open")) if isinstance(state, dict)
+                   else bool(getattr(circuit_breaker, "is_open", False)))
+        if tripped and details:
+            _attach_budget_snapshot(circuit_breaker, details)
+        return tripped
     except Exception:  # noqa: BLE001 - 熔断失败不吞告警/不崩计量
         return False
 
@@ -357,7 +407,17 @@ def meter_usage(*, tokens: int, goal=None, team=None, agent=None,
             reason = ("预算超限（enforce=true）："
                       + ", ".join(f"{d}={goals[d]}" for d in over_dims)
                       + f" 本次 +{delta} token")
-            tripped = _trip_breaker(circuit_breaker, reason, now=now)
+            budget_details = {
+                "enforce": True,
+                "dimensions": dict(goals),
+                "over_dimensions": list(over_dims),
+                "used": {dim: used[dim]["used"] for dim in DIMENSIONS},
+                "limits": {dim: limits[dim]["limit"] for dim in DIMENSIONS},
+                "ratios": dict(ratios),
+                "tokens_delta": delta,
+            }
+            tripped = _trip_breaker(circuit_breaker, reason, now=now,
+                                    details=budget_details)
             action = "enforce_trip" if tripped else "enforce_trip_failed"
         else:
             # 影子模式：只告警不熔断，绝不调用 circuit_breaker
