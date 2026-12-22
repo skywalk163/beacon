@@ -116,6 +116,11 @@ def find_sh() -> str:
 def build_env(code_root: Path, data_root: Path, config_path: str,
               python_exe: str) -> dict[str, str]:
     env = os.environ.copy()
+    # T-1188：BEACON_RUN_MODE 由 scheduler_setup.ps1 RunNow 注入（默认 cycle）；
+    # 显式保留并归一空白后原样透传给 run_night.sh（cycle → 验收器 --mode cycle）。
+    run_mode = (env.get("BEACON_RUN_MODE") or "").strip()
+    if run_mode:
+        env["BEACON_RUN_MODE"] = run_mode
     env["BEACON_CODE_ROOT"] = code_root.as_posix()
     env["BEACON_DATA_ROOT"] = data_root.as_posix()
     if config_path:
