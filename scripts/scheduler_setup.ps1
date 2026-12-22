@@ -39,6 +39,7 @@ param(
     [string]$LlmModel = '',
     [string]$DataRoot = '',
     [string]$ShPath = '',
+    [string]$RunMode = '',
     [switch]$DryRun
 )
 
@@ -262,6 +263,17 @@ switch ($Action) {
         $modeLlmUrl = Get-BeaconConfigValue 'llm_url'
         if (-not $modeLlmUrl -and $env:BEACON_LLM_URL) { $modeLlmUrl = $env:BEACON_LLM_URL }
         $isMockGateway = [bool]($modeLlmUrl -and ($modeLlmUrl -match '18099'))
+        # T-1188：无新卡夜不再误报 rc=20——RunNow 统一注入 BEACON_RUN_MODE
+        # （-RunMode 参数 > 进程 env BEACON_RUN_MODE > 默认 cycle）。cycle 仅放宽
+        # verify 的无新卡夜晨报门禁；显式 -RunMode night 可恢复严格夜跑口径。
+        # 取值只允许 cycle|night，非法值回落 night 并留日志（不静默传垃圾）。
+        $resolvedRunMode = if ($RunMode) { $RunMode } elseif ($env:BEACON_RUN_MODE) { $env:BEACON_RUN_MODE } else { 'cycle' }
+        $resolvedRunMode = $resolvedRunMode.Trim().ToLowerInvariant()
+        if ($resolvedRunMode -notin @('cycle', 'night')) {
+            Add-Content -LiteralPath $LogPath -Encoding UTF8 `
+                -Value ("[{0}] BEACON_RUN_MODE 非法取值 '{1}'，回落 night" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $resolvedRunMode)
+            $resolvedRunMode = 'night'
+        }
         $shRun = Resolve-BeaconShell -ExplicitPath $ShPath
         if ($isMockGateway) {
             $env:BEACON_CODE_ROOT = ConvertTo-BeaconShPath $RepoRoot
@@ -270,8 +282,9 @@ switch ($Action) {
             $env:BEACON_PYTHON = ConvertTo-BeaconShPath $PythonPath
             $env:BEACON_RUN_DATE = (Get-Date).ToString('yyyy-MM-dd')
             $env:BEACON_VERIFY = '1'
+            $env:BEACON_RUN_MODE = $resolvedRunMode
             Add-Content -LiteralPath $LogPath -Encoding UTF8 `
-                -Value ("[{0}] mock 网关联调模式（llm_url 含 18099）：python={1} script={2} data={3}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $PythonPath, $runNightWithMockScript, $resolvedDataRoot)
+                -Value ("[{0}] mock 网关联调模式（llm_url 含 18099）：python={1} script={2} data={3} run_mode={4}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $PythonPath, $runNightWithMockScript, $resolvedDataRoot, $resolvedRunMode)
             & $PythonPath $runNightWithMockScript *>> $LogPath
             $code = $LASTEXITCODE
         } elseif ($shRun -and (Test-Path -LiteralPath $runNightScript)) {
@@ -281,13 +294,15 @@ switch ($Action) {
             $env:BEACON_PYTHON = ConvertTo-BeaconShPath $PythonPath
             $env:BEACON_RUN_DATE = (Get-Date).ToString('yyyy-MM-dd')
             $env:BEACON_VERIFY = '1'
+            $env:BEACON_RUN_MODE = $resolvedRunMode
             Add-Content -LiteralPath $LogPath -Encoding UTF8 `
-                -Value ("[{0}] run_night.sh 完整链路：sh={1} script={2} data={3}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $shRun, $runNightScript, $resolvedDataRoot)
+                -Value ("[{0}] run_night.sh 完整链路：sh={1} script={2} data={3} run_mode={4}" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $shRun, $runNightScript, $resolvedDataRoot, $resolvedRunMode)
             & $shRun (ConvertTo-BeaconShPath $runNightScript) *>> $LogPath
             $code = $LASTEXITCODE
         } else {
             Add-Content -LiteralPath $LogPath -Encoding UTF8 `
-                -Value ("[{0}] 未找到 POSIX sh 或 run_night.sh，回退裸 CLI run-night（无归档/verify）" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'))
+                -Value ("[{0}] 未找到 POSIX sh 或 run_night.sh，回退裸 CLI run-night（无归档/verify，run_mode={1}）" -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'), $resolvedRunMode)
+            $env:BEACON_RUN_MODE = $resolvedRunMode
             & $PythonPath -m beacon.cli run-night *>> $LogPath
             $code = $LASTEXITCODE
         }
