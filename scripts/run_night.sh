@@ -44,7 +44,13 @@ MAX_HOURS=${BEACON_MAX_HOURS:-}
 INTERVAL=${BEACON_INTERVAL:-}
 VERIFY=${BEACON_VERIFY:-1}
 
-PYTHONPATH="$CODE_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+# T-1166 Windows 兼容：CODE_ROOT 在 Windows 是 POSIX 风格路径（G:/...），
+# Windows Python 的 PYTHONPATH 用分号分隔且不认 POSIX 盘符路径；优先用调用方
+# 已注入的原生 PYTHONPATH（run_night_with_mock.py 传的是 Windows 格式），
+# 仅当未注入时才用 CODE_ROOT 兜底（POSIX 环境）。
+if [ -z "${PYTHONPATH:-}" ]; then
+  PYTHONPATH="$CODE_ROOT"
+fi
 export PYTHONPATH
 # T-1047：Windows 计划任务/非交互进程默认 cp936 控制台编码，hive 状态 JSON
 # 含 Unicode 符号时会 UnicodeEncodeError 导致 preflight 假红；统一 UTF-8。
