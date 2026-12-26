@@ -752,3 +752,27 @@ python scripts/verify_streak.py reports --nights N --json   # rc=0 收口
 截至 2026-12-18：仓库与 fb98 上只有 `night-2026-12-18` 一夜真产物，
 12-19 / 12-20 由 `BeaconNightly` 每天 22:00 自动产出；在它们落盘前不得伪造，
 `streak_status.json` 当前为 `连续值守：1/3 夜`（待 12-19/12-20 自动追上）。
+
+## 9. 影子期到期评估（只读，T-1333）
+
+预算硬顶与知识注入进入正式开关前，用只读脚本对照 336h/14 夜/5% 口径检查影子证据；**脚本不写任何文件、不改 env/配置/开关，变更必须由用户拍板**。
+
+```powershell
+# 默认数据根 .beacon-data（找不到时回退旧仓 reports 并标注 legacy_location）
+python scripts\shadow_review.py                 # 中文文本摘要
+python scripts\shadow_review.py --json          # 结构化 JSON（不落盘）
+python scripts\shadow_review.py --root G:\dswork\duan-light-merge\.beacon-data --as-of 2026-12-26T00:00:00Z --json
+```
+
+读取与判定口径：
+- 日志：`<root>/reports/budget_shadow.jsonl`（预算影子流水 `kind=budget_meter`）与 `<root>/reports/knowledge_inject_shadow.jsonl`（知识注入影子）；缺失如实报 `exists=false`，不伪造时长；
+- 累计影子时长：真实日志（mock 标记行剔除）最早→最晚时间戳跨度；**mock 联调数据不计**；距 336h 差额 = `max(0, 336 - hours_accumulated)`；`expired = hours_accumulated >= 336`；
+- 知识注入：候选引用覆盖、逐条目引用次数、`misdecompose_rate`（严格 `< 0.05` 才通过，无样本记 `null` 且不可放行）、连续有候选引用夜数需 `>= 14`；
+- 网关：读取 `beacon.yaml` 的 `llm_url/llm_model`（env `BEACON_LLM_URL/BEACON_LLM_MODEL` 优先）；模型/URL 含 mock 或 18099 判 mock，数据不可用于真实校准，需真实网关恢复后复跑；
+- 当前开关：预算读 `config/budget.yaml` 的 `enforce`（true=enforce，false=shadow）；知识注入读 `KNOWLEDGE_INJECT_ENABLED`（默认 off）；
+- 建议码：`continue_observe`（未满 336h 且无缺失）、`ready_for_release_review`（到期且真实数据/网关/误拆率/连续夜全部满足）、`insufficient_data_rerun`（mock/日志缺失/误拆样本不足需复跑）。
+
+放行与回滚边界：
+- 预算 `enforce=false→true`：真实数据满 336h、告警/超限校准完成、用户拍板；回滚把 `config/budget.yaml` 的 `enforce` 改回 `false`（热加载），确认预算超限只告警不熔断（`action=shadow_alert`）并留审计；
+- 知识注入 `off→on`：真实数据满 336h、连续 ≥14 夜有候选引用、误拆率严格 <5%（同 `verify_streak` 口径）、双轨可见性/私有 0 泄漏回归通过、用户拍板；回滚立即改回 `off`，核对 prompt 与 V10 基线逐字节一致；
+- 阈值 336h / 5% / 14 夜固定，不在验收时临时调整；2026-12-26 快照与结论见 `docs/shadow-review-20261226.md`。
