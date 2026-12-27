@@ -790,3 +790,34 @@ python scripts\shadow_review.py --root G:\dswork\duan-light-merge\.beacon-data -
 - 预算 `enforce=false→true`：真实数据满 336h、告警/超限校准完成、用户拍板；回滚把 `config/budget.yaml` 的 `enforce` 改回 `false`（热加载），确认预算超限只告警不熔断（`action=shadow_alert`）并留审计；
 - 知识注入 `off→on`：真实数据满 336h、连续 ≥14 夜有候选引用、误拆率严格 <5%（同 `verify_streak` 口径）、双轨可见性/私有 0 泄漏回归通过、用户拍板；回滚立即改回 `off`，核对 prompt 与 V10 基线逐字节一致；
 - 阈值 336h / 5% / 14 夜固定，不在验收时临时调整；2026-12-26 快照与结论见 `docs/shadow-review-20261226.md`。
+
+
+## 10. 分解防重复门禁（T-1336）
+
+### 10.1 重复卡成因（2026-12-22 清理复盘的 G-0001 事故）
+
+`tasks/beacon` 子板 **T-1042~T-1046** 五张卡（凭据预检 / 夜间执行 / 定时告警 / 人审回路 / 日报投递）是对目标 G-0001 **重复分解生成的第二份**：与已完成 T-1013~T-1017 同题、同 repo、同 paths。根因是发卡链路缺少幂等键——同一目标重新分解（草稿被清理/重建成新批次）或同夜重跑派活时，`dispatcher` 只按 `draft_id` 过滤已发布（`state/orchestrator.json` 的 `published`），不比对「目标+标题+paths」，于是又调 `hive task new` 发了一轮同名卡，浪费领取池并污染统计。
+
+### 10.2 去重口径（发卡前门禁，三层判据）
+
+派活器 `beacon/dispatcher.py::publish_card` 在调用 `hive task new` **之前**做只读防重复检查（默认开启）：
+
+| 判据 | 命中条件 | 结果 / reason |
+|---|---|---|
+| 台账同目标 | 持久化发布台账 `state/publish_ledger.json` 已有同 `goal_id + 标题 + repo + paths` 记录（draft_id 不参与指纹） | 跳过，`status=deduped`，`reason=same_goal_title_paths` |
+| 台账跨批 | 台账已有同 `repo + paths + title`（goal_id 不同）记录 | 跳过，`reason=cross_batch_title_paths` |
+| 存量活跃卡 | `hive_dir/tasks/`（跳过 `archive/`）存在同 `repo + paths + title` 且状态**非 closed/done/archived/failed** 的卡 | 跳过，`reason=existing_active_card`，证据带 card_id |
+
+- **跳过证据**：审计 `dispatch.deduped`（`beacon.log`）+ 台账 `deduped[]` 追加 `event=skipped_duplicate` 条目 + `run_once` 结果 `dispatch.deduped` / `dispatch.skipped_duplicate`（含 reason/evidence）；不调用 `hive task new`，不写 `published_map`。
+- **显式放行**：`dispatcher.publish_card(..., force=True)` / `dispatcher.dispatch(..., force=True)` / 编排配置 `publish_dedupe_force: true`（记审计 `dispatch.dedupe_forced`，台账条目 `forced=true`）。
+- **关闭门禁（排障/反证用）**：`publish_card(..., dedupe=False)` 或编排配置 `publish_dedupe: false`；清空台账且无存量活跃卡时也会重新放行（测试 `tests/test_decompose_dedupe.py` 以此做反证）。
+- **不误伤**：同目标不同 paths、新目标且不同标题/paths 的合法新卡正常发布；`paths` 归一（反斜杠转 `/`、去尾 `/`、排序去重）只影响比较，不改卡面。
+- **同夜重跑幂等**：`drafts_exist` 跳过重复分解 + `published_map` 过滤已发 draft + 台账按 goal+标题+paths 拦截新批次，三层叠加后重跑 0 新卡。
+- **配置项**：`publish_dedupe`（默认 `true`）、`publish_dedupe_force`（默认 `false`）、`publish_ledger`（默认 `state/publish_ledger.json`，相对数据根）。
+- **台账位置与 schema**：`<数据根>/state/publish_ledger.json` → `{version, updated_at, entries: {<sha1(goal_id,title,repo,paths)>: {goal_id,title,repo,paths,key,cross_key,card_id,draft_id,status,agent,forced,published_at}}, deduped: [...]}`；`entries` 只记 `published` 成功卡，`deduped` 最多保留最近 500 条。
+
+### 10.3 存量重复处理与统计口径
+
+- **已存在的重复卡**（如 T-1042~T-1046）按重复卡「关闭作废」（即 `state=closed` 作废 / closed 作废）：保留原始关闭说明与日期，不删卡；关闭作废**不等于失败**，不参与成功/失败统计（周报/汇总里单列 `closed`，与 `done` / `failed` 区分），也不再占用领取池。
+- 已被判 `closed` / `done` / `archived` 的历史卡不触发存量活跃卡拦截（只拦未收口的同题卡）；它们的防复发由台账（后续新发布的卡都会入账）和三层判据保证。
+- 上线本门禁后，同一目标再次分解/同夜重跑只会在 `dispatch.deduped` 与台账 `deduped[]` 留痕，**0 新卡**；确需重发（例如改题改路径后的合法新任务）调整 paths 或显式 `force`。

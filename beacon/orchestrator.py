@@ -383,6 +383,11 @@ def run_once(config: dict | None = None, *,
                                                  "reports/daily.md"))
     log_file = _resolve(root_path, config.get("log_file", "beacon.log"))
     ledger_path = _resolve_ledger_path(root_path, config, env)
+    # T-1336：发布台账（防重复门禁的持久化记录，独立于 orchestrator.json）
+    publish_ledger_path = _resolve(
+        root_path, config.get("publish_ledger", "state/publish_ledger.json"))
+    dedupe_enabled = _as_bool(config.get("publish_dedupe", True), True)
+    dedupe_force = _as_bool(config.get("publish_dedupe_force", False), False)
     agents_csv = _resolve_config_file(
         root_path, config.get("agents_csv", "config/agents.csv"))
     rules_path = _resolve_config_file(
@@ -566,13 +571,21 @@ def run_once(config: dict | None = None, *,
                          "skipped": True, "reason": "workflow_stage_disabled"}
         pending_approval = 0
     else:
-        dispatch_info = {"planned": [], "published": [], "errors": []}
+        dispatch_info = {"planned": [], "published": [], "errors": [],
+                         "deduped": [], "skipped_duplicate": []}
         try:
             pending_approval = approval_mod.count_pending(drafts_dir)
         except Exception as exc:  # noqa: BLE001
             pending_approval = 0
             _record_error("approval.pending", exc)
         dispatch_info["pending_approval"] = pending_approval
+        # T-1336：只读扫描 hive tasks/ 存量活跃卡，供跨批防重复门禁比对
+        existing_cards: list[dict] | None = None
+        if not dry_run and dedupe_enabled:
+            try:
+                existing_cards = disp_mod.scan_hive_tasks(hive_dir)
+            except Exception:  # noqa: BLE001 —— 扫描失败降级为台账门禁
+                existing_cards = []
         try:
             approved = disp_mod.load_approved_drafts(drafts_dir)
         except Exception as exc:  # noqa: BLE001
@@ -606,8 +619,23 @@ def run_once(config: dict | None = None, *,
                 continue
             try:
                 published = disp_mod.publish_card(
-                    draft, hive_dir=hive_dir, agent=agent, runner=hive_runner)
+                    draft, hive_dir=hive_dir, agent=agent, runner=hive_runner,
+                    ledger_path=publish_ledger_path,
+                    existing_cards=existing_cards,
+                    dedupe=dedupe_enabled, force=dedupe_force)
                 published["draft_id"] = draft_id
+                if published.get("status") == "deduped":
+                    item = {
+                        "draft_id": draft_id,
+                        "title": str(draft.get("title", "")),
+                        "event": "skipped_duplicate",
+                        "reason": published.get("reason", ""),
+                        "detail": published.get("detail", ""),
+                        "evidence": published.get("evidence", {}),
+                    }
+                    dispatch_info["deduped"].append(item)
+                    dispatch_info["skipped_duplicate"].append(item)
+                    continue
                 dispatch_info["published"].append(published)
                 if published.get("status") in ("published", "lost"):
                     published_map[draft_id] = {
