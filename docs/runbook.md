@@ -652,6 +652,18 @@ python scripts/verify_streak.py <DATA_ROOT>/reports --nights N --json   # rc=0 �
 | 2026-12-20 | win10 值守机（生产） | 第 3 夜 | **待跑**（本卡交付时日历未到） | — |
 | 2026-12-18 | fb98（非生产数据根） | 断网演练：`BEACON_LLM_URL=http://127.0.0.1:1/v1` | preflight 红、0 发卡、0 沉淀、告警 1 条（脱敏） | 见下 |
 | 2026-12-18 | 任意开发机 | 合成 fixture：`tests/test_streak_live.py`（24 例）+ `tests/test_streak.py`（10 例） | 全绿（`python -m pytest -q tests/test_streak_live.py`） | 只覆盖口径，**不计入**真连续达标 |
+| 2026-12-22 ~ 2026-12-27 | win10 值守机（生产） | T-1334 到期汇总：核对 `.beacon-data/reports` 全部真夜产物 | 连续 6 夜达标（`verify_nogateway.ok=true`、`zero_human.ok=true`、`gateway_used=[]`、无误拆 rate=0.0、幂等 OK、无合成目录）；`verify_streak.py --nights 3 --json` **rc=0**，`streak=6` | `G:\dswork\duan-light-merge\.beacon-data\reports\night-2026-12-22`～`night-2026-12-27`（各含 verify_nogateway.json/run_night.json/preflight.json/daily.md）；`streak_status.json` 同步为 `连续值守：6/3 夜` |
+| 2026-12-18 ~ 2026-12-21 | win10 值守机（生产） | 历史真夜（配置/网关口径修正前） | 未计达标（12-18 verify 未过；12-19~21 零人工/零网关未达成），如实留档，连续链断在 12-21，非缺口（`missing_dates=[]`） | 同目录 `night-2026-12-18`～`night-2026-12-21` |
+
+**T-1334 汇总原始关键输出（2026-12-27，`python scripts/verify_streak.py G:\dswork\duan-light-merge\.beacon-data\reports --nights 3 --json`，rc=0）**
+
+```text
+ok=true  required_nights=3  nights_total=3  streak=6
+streak_dates=["2026-12-22","2026-12-23","2026-12-24","2026-12-25","2026-12-26","2026-12-27"]  streak_broken_at="2026-12-21"
+misdecompose: auto_published=0 escalated=0 healed=0 attempted=0 rate=0.0 ok=true (threshold=0.05)
+idempotency: ok=true  duplicate_memory_ids=[]  duplicate_card_ids=[]
+nights[12-25/12-26/12-27]: verify_ok=true zero_human=true zero_gateway=true claimed=5 done=5 failed=0 preflight_ok=true published=5 memories=15 qualifies=true reasons=[]
+```
 
 **断网演练原文（2026-12-18 05:52Z，fb98 非生产数据根）**
 
@@ -752,6 +764,8 @@ python scripts/verify_streak.py reports --nights N --json   # rc=0 收口
 截至 2026-12-18：仓库与 fb98 上只有 `night-2026-12-18` 一夜真产物，
 12-19 / 12-20 由 `BeaconNightly` 每天 22:00 自动产出；在它们落盘前不得伪造，
 `streak_status.json` 当前为 `连续值守：1/3 夜`（待 12-19/12-20 自动追上）。
+
+**2026-12-27（T-1334 到期汇总更新）**：`.beacon-data/reports` 已有 10 个真实 `night-*` 目录（12-18～12-27，无合成夜），其中 12-22～12-27 连续 6 夜达标（`verify_streak.py --nights 3 --json` rc=0，`streak=6`，误拆率 0.0，幂等 OK，`missing_dates=[]`）；12-18～12-21 为修正前历史夜，如实不计达标。`streak_status.json` 已由每日检查刷新为 `连续值守：6/3 夜`（updated_at=2026-12-27T08:00:30+08:00）。真 3 夜已达成，无待补缺口。
 
 ## 9. 影子期到期评估（只读，T-1333）
 
