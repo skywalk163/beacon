@@ -782,14 +782,14 @@ python scripts\shadow_review.py --root G:\dswork\duan-light-merge\.beacon-data -
 - 日志：`<root>/reports/budget_shadow.jsonl`（预算影子流水 `kind=budget_meter`）与 `<root>/reports/knowledge_inject_shadow.jsonl`（知识注入影子）；缺失如实报 `exists=false`，不伪造时长；
 - 累计影子时长：真实日志（mock 标记行剔除）最早→最晚时间戳跨度；**mock 联调数据不计**；距 336h 差额 = `max(0, 336 - hours_accumulated)`；`expired = hours_accumulated >= 336`；
 - 知识注入：候选引用覆盖、逐条目引用次数、`misdecompose_rate`（严格 `< 0.05` 才通过，无样本记 `null` 且不可放行）、连续有候选引用夜数需 `>= 14`；
-- 网关：读取 `beacon.yaml` 的 `llm_url/llm_model`（env `BEACON_LLM_URL/BEACON_LLM_MODEL` 优先）；模型/URL 含 mock 或 18099 判 mock，数据不可用于真实校准，需真实网关恢复后复跑；
+- 网关：读取 `beacon.yaml` 的 `llm_url/llm_model`（env `BEACON_LLM_URL/BEACON_LLM_MODEL` 优先）；模型/URL 含 mock 或 18099 判 mock，数据不可用于真实校准，需真实网关恢复后复跑；数据根与仓库均无 `beacon.yaml` 时回退 `config/beacon.example.yaml` 会标 `source_is_example=true` 且 `restored=false`（示例配置不算恢复证据，`missing` 含 `gateway_config_missing_or_example`）；
 - 当前开关：预算读 `config/budget.yaml` 的 `enforce`（true=enforce，false=shadow）；知识注入读 `KNOWLEDGE_INJECT_ENABLED`（默认 off）；
 - 建议码：`continue_observe`（未满 336h 且无缺失）、`ready_for_release_review`（到期且真实数据/网关/误拆率/连续夜全部满足）、`insufficient_data_rerun`（mock/日志缺失/误拆样本不足需复跑）。
 
 放行与回滚边界：
 - 预算 `enforce=false→true`：真实数据满 336h、告警/超限校准完成、用户拍板；回滚把 `config/budget.yaml` 的 `enforce` 改回 `false`（热加载），确认预算超限只告警不熔断（`action=shadow_alert`）并留审计；
 - 知识注入 `off→on`：真实数据满 336h、连续 ≥14 夜有候选引用、误拆率严格 <5%（同 `verify_streak` 口径）、双轨可见性/私有 0 泄漏回归通过、用户拍板；回滚立即改回 `off`，核对 prompt 与 V10 基线逐字节一致；
-- 阈值 336h / 5% / 14 夜固定，不在验收时临时调整；2026-12-26 快照与结论见 `docs/shadow-review-20261226.md`。
+- 阈值 336h / 5% / 14 夜固定，不在验收时临时调整；2026-12-26 快照与 2026-12-28 复跑结论（仍为 `insufficient_data_rerun` / no-go）见 `docs/shadow-review-20261226.md`；外部试测状态（`pending_human_trial`，待真人执行）与阻塞原因见 `docs/external-trial/试测台账.md`。
 
 
 ## 10. 分解防重复门禁（T-1336）

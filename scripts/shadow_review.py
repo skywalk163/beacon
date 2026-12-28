@@ -192,7 +192,10 @@ def _resolve_switch_configs(root: Path, budget_config: str, gateway_config: str,
         candidates.extend([REPO_ROOT / "config" / "beacon.yaml",
                            REPO_ROOT / "config" / "beacon.example.yaml"])
         gateway_path = next((p for p in candidates if p.is_file()), candidates[-1])
-    return {"budget_config": budget_path, "gateway_config": gateway_path}
+    # 示例配置（beacon.example.yaml）不是真实部署配置，不能当作「网关已恢复」的证据。
+    gateway_is_example = gateway_path.name == "beacon.example.yaml"
+    return {"budget_config": budget_path, "gateway_config": gateway_path,
+            "gateway_is_example": gateway_is_example}
 
 
 def _load_budget_switch(config_path: Path) -> dict:
@@ -244,7 +247,8 @@ def _load_knowledge_switch(env: dict | None = None) -> dict:
     }
 
 
-def _load_gateway(gateway_path: Path, env: dict | None = None) -> dict:
+def _load_gateway(gateway_path: Path, env: dict | None = None, *,
+                  is_example: bool = False) -> dict:
     """网关/模型来源：判断是否 mock、是否恢复真实网关（只读）。"""
     env = os.environ if env is None else env
     scalars = _read_yaml_scalars(gateway_path)
@@ -260,7 +264,9 @@ def _load_gateway(gateway_path: Path, env: dict | None = None) -> dict:
     if any(word in low_url for word in _MOCK_WORDS) or ":18099" in low_url:
         mock_reasons.append("llm_url_points_to_mock_port")
     is_mock = bool(model) and bool(mock_reasons)
-    if not model:
+    if is_example:
+        mock_reasons.append("gateway_config_is_example")
+    if not model or is_example:
         restored = False
     else:
         restored = not is_mock
@@ -270,6 +276,7 @@ def _load_gateway(gateway_path: Path, env: dict | None = None) -> dict:
         "llm_model": str(model),
         "llm_url": _sanitize_url(str(url)),
         "source": str(gateway_path),
+        "source_is_example": bool(is_example),
         "reasons": mock_reasons,
     }
 
@@ -478,7 +485,8 @@ def evaluate(*, root: str | Path | None = None, budget_config: str = "",
         "budget": _load_budget_switch(configs["budget_config"]),
         "knowledge_inject": _load_knowledge_switch(env),
     }
-    gateway = _load_gateway(configs["gateway_config"], env)
+    gateway = _load_gateway(configs["gateway_config"], env,
+                            is_example=bool(configs.get("gateway_is_example")))
 
     def _locate(rel: Path) -> tuple[Path, bool]:
         primary = root_path / rel
@@ -514,6 +522,8 @@ def evaluate(*, root: str | Path | None = None, budget_config: str = "",
     missing: list[str] = []
     if gateway["mock"]:
         missing.append("gateway_mock_not_calibratable")
+    if gateway.get("source_is_example"):
+        missing.append("gateway_config_missing_or_example")
     if not gateway["restored"]:
         missing.append("gateway_not_restored")
     if budget_shadow_open and (not budget_summary["exists"]
@@ -583,6 +593,7 @@ def evaluate(*, root: str | Path | None = None, budget_config: str = "",
         "schema": SCHEMA,
         "generated_at": _iso(as_of_dt),
         "root": str(root_path),
+        "data_root_exists": root_path.is_dir(),
         "read_only": True,
         "auto_switch_change": False,
         "thresholds": {
@@ -640,7 +651,8 @@ def render_text(report: dict) -> str:
         f"开关: 预算 enforce={sw['budget'].get('enforce')} ({sw['budget'].get('mode')}) / "
         f"知识注入 {sw['knowledge_inject'].get('mode')}",
         f"网关: model={gw.get('llm_model') or '(空)'} url={gw.get('llm_url') or '(空)'} "
-        f"mock={gw.get('mock')} restored={gw.get('restored')}",
+        f"mock={gw.get('mock')} restored={gw.get('restored')} "
+        f"example={gw.get('source_is_example', False)}",
         f"预算影子: exists={b['exists']} entries={b['entries_total']} "
         f"real={b['real_entries']} mock={b['mock_entries']} "
         f"累计={b['hours_accumulated']}h/336h 差={b['remaining_hours']}h "

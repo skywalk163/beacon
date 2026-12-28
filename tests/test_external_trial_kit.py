@@ -32,6 +32,7 @@ import external_trial_check as etc  # noqa: E402
 DOC_TRIAL = ROOT / "docs" / "external-trial" / "试测手册.md"
 DOC_FEEDBACK = ROOT / "docs" / "external-trial" / "反馈模板.md"
 DOC_INVITE = ROOT / "docs" / "external-trial" / "邀请文案.md"
+DOC_LEDGER = ROOT / "docs" / "external-trial" / "试测台账.md"
 
 # 真实 token 形态（命中即失败）：hv_/sk-/ghp_/Bearer 后跟长串、token=<字面值>
 TOKEN_PATTERNS = [
@@ -52,7 +53,7 @@ def _read(path: Path) -> str:
 # 文档齐备与边界
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("path", [DOC_TRIAL, DOC_FEEDBACK, DOC_INVITE])
+@pytest.mark.parametrize("path", [DOC_TRIAL, DOC_FEEDBACK, DOC_INVITE, DOC_LEDGER])
 def test_docs_exist_and_nonempty(path: Path) -> None:
     assert path.is_file(), f"缺交付文档：{path}"
     text = _read(path)
@@ -98,7 +99,7 @@ def test_invite_copy_has_positioning_duration_and_public_links() -> None:
     assert "127.0.0.1" not in text
 
 
-@pytest.mark.parametrize("path", [DOC_TRIAL, DOC_FEEDBACK, DOC_INVITE,
+@pytest.mark.parametrize("path", [DOC_TRIAL, DOC_FEEDBACK, DOC_INVITE, DOC_LEDGER,
                                   SCRIPTS / "external_trial_check.py"])
 def test_no_real_token_shapes(path: Path) -> None:
     text = _read(path)
@@ -360,3 +361,34 @@ def test_script_is_get_only_and_never_prints_credentials() -> None:
     # 不读取环境变量里的 token（BEACON_CONSOLE_TOKENS 只在文档中出现）
     assert "BEACON_CONSOLE_TOKENS" not in src
     assert "os.environ" not in src
+
+
+# --------------------------------------------------------------------------
+# T-1349：试测台账（真人未执行时保持 pending_human_trial，不伪造结果）
+# --------------------------------------------------------------------------
+
+def test_trial_ledger_keeps_pending_and_records_blocker() -> None:
+    text = _read(DOC_LEDGER)
+    assert "pending_human_trial" in text
+    assert "试测次数" in text
+    assert "阻塞原因" in text
+    assert "待填" in text
+    assert ("未执行" in text) or ("待真人执行" in text)
+    # 不得出现任何未发生的通过结论
+    for claim in FORBIDDEN_CLAIMS:
+        assert claim not in text, f"台账含未发生事实：{claim}"
+    # 状态不得被写成已完成
+    assert "| 状态码 | `completed`" not in text
+    assert "| 状态码 | completed" not in text
+    # 自检记录必须明确区分「不是真人试测」
+    assert "不是真人试测" in text
+    assert "external_trial_check.py" in text
+
+
+def test_trial_manual_points_to_ledger_and_pending_status() -> None:
+    text = _read(DOC_TRIAL)
+    assert "试测台账.md" in text
+    assert "pending_human_trial" in text
+    # 手册仍不得声称真人试测已完成
+    for claim in FORBIDDEN_CLAIMS:
+        assert claim not in text, f"试测手册含未发生事实：{claim}"
