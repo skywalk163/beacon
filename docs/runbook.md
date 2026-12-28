@@ -821,3 +821,12 @@ python scripts\shadow_review.py --root G:\dswork\duan-light-merge\.beacon-data -
 - **已存在的重复卡**（如 T-1042~T-1046）按重复卡「关闭作废」（即 `state=closed` 作废 / closed 作废）：保留原始关闭说明与日期，不删卡；关闭作废**不等于失败**，不参与成功/失败统计（周报/汇总里单列 `closed`，与 `done` / `failed` 区分），也不再占用领取池。
 - 已被判 `closed` / `done` / `archived` 的历史卡不触发存量活跃卡拦截（只拦未收口的同题卡）；它们的防复发由台账（后续新发布的卡都会入账）和三层判据保证。
 - 上线本门禁后，同一目标再次分解/同夜重跑只会在 `dispatch.deduped` 与台账 `deduped[]` 留痕，**0 新卡**；确需重发（例如改题改路径后的合法新任务）调整 paths 或显式 `force`。
+
+## 11. 三远端镜像统一（T-1352）
+
+beacon 仓的 GitHub 发布线（`github/main`，旧 `18cd409`）与开发线（`gitcode/main` / `origin/main`，`69ed51e`）曾是无共同祖先的两条独立历史；2026-12-28 的 T-1352 已核对并统一：
+
+- **基线**：以 `gitcode/main`（`69ed51e`，含 T-1333~T-1336 交付）内容为准；`github` 线是 2026-12-20 全量发布快照加若干同题重做提交，无独有文件/实质内容，无需 cherry-pick。
+- **统一方式**：本地双亲合并提交 `88839aa`（`git merge -s ours --allow-unrelated-histories github/main`，树与 `69ed51e` 逐字节一致，两个旧 `main` 均成为可达历史），再以快进推到 `origin` / `gitcode` / `github` 三远端 `main`；不删分支、不强推、不改写已推送历史。
+- **运维注意**：三远端以 `main` 为唯一基准；发布线不要再从旧工作副本直推（CRLF/GBK 残留会制造假 diff），统一用 `git push <remote> main` 或从主线快进。
+- 详细核对输出（SHA / ahead-behind / 差异 / 逐项处置 / 回滚追溯）见 `docs/mirror-unify.md`；复核：`git ls-remote <remote> refs/heads/main` 三远端一致、`git merge-base github/main gitcode/main` 有输出（= 统一提交）。
