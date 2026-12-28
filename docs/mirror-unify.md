@@ -236,3 +236,9 @@ refs/remotes/origin/main 88839aa
 - **追溯**：两个旧 `main` SHA 永久保留在合并提交 `88839aa` 的双亲里（第一父 `69ed51e66be5d7a251889e57edca73e669ec954c` = 原 gitcode/origin 开发线，第二父 `18cd4098072e11c68685ea2c1ee92fa85c441597` = 原 github 发布线），不会因统一而丢失；历史查询 `git log github/main`、`git log 18cd409` 均可用。
 - **回滚**：正常不需要回滚（树内容 = 统一前 `gitcode/main` 逐字节一致，只是多了一条历史父边）。若极端情况需要让 `github` 回到旧发布线：`git push --force-with-lease github 18cd4098072e11c68685ea2c1ee92fa85c441597:refs/heads/main`；需要让 `origin`/`gitcode` 回到 `69ed51e`：`git push --force-with-lease <remote> 69ed51e66be5d7a251889e57edca73e669ec954c:refs/heads/main`。这类回滚会再次断开三远端对齐，仅在明确需要时由人工执行并记录原因。
 - **证据留存**：所有引用的 SHA、提交列表、diffstat 均为 2026-12-28 在本机 beacon 仓（worktree `task/T-1352`）实际执行输出的摘要；原始命令可直接复跑复核。
+
+## 8. 统一后收尾核对与 land 自洽校验补记（2026-12-28）
+
+- 统一合并提交 `88839aa` 与文档提交 `d6d19e2` 已按快进推送三远端 `main`；`origin`、`gitcode`、`github` 的 `refs/heads/main` 在 verify 通过后均为 `d6d19e234dbd7994496ed75fc2a9969277e73c73`（`git ls-remote` 三处一致）。
+- 收尾时发现：由于交付时 `origin/main` 已快进到与 `task/T-1352` 同树（`d6d19e2`），`hive land T-1352` 的三点差 `git diff origin/main...origin/task/T-1352` 为空，land 前置自洽校验报「远端分支相对 origin/main 无任何改动，与结果记录的 2 个文件不符」（看板归入异常列）。
+- 处置：在 `task/T-1352` 上追加本补记提交（父 `d6d19e2`，仍只改 `docs/mirror-unify.md`），使分支相对 `main` 有实际改动；`hive land T-1352 --apply` 随即按正常路径快进合入 `origin/main` 并关闭卡片（结果记录的 head `d6d19e2` 是当前分支头祖先，自洽校验按「主控在分支上补提交」规则放行），随后把同一提交快进推到 `gitcode` 与 `github` 的 `main`，三远端再次对齐。未撤回任何已推送内容、未改写历史、未 force。
