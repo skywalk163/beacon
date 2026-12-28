@@ -350,3 +350,38 @@ def test_CLI非法as_of返回2(tmp_path):
                              "PYTHONDONTWRITEBYTECODE": "1"})
     assert cp.returncode == 2
     assert "as-of" in cp.stderr
+
+
+# ---------------------------------------------------------------------------
+# T-1349：示例配置不得当作真实网关恢复 / 复跑记录如实
+# ---------------------------------------------------------------------------
+
+def test_无真实beacon_yaml时示例配置不算网关恢复(tmp_path):
+    """数据根与仓库均无 beacon.yaml 时，回退 beacon.example.yaml 不得报 restored=true。"""
+    root = tmp_path / "data_no_gateway"
+    (root / "config").mkdir(parents=True, exist_ok=True)
+    (root / "reports").mkdir(parents=True, exist_ok=True)
+    (root / "config" / "budget.yaml").write_text(
+        BUDGET_YAML.format(enforce="false"), encoding="utf-8")
+    # 不写 beacon.yaml / config/beacon.yaml，强制回退到 config/beacon.example.yaml
+    rep = _evaluate(root)
+    gw = rep["gateway"]
+    assert gw["source_is_example"] is True
+    assert gw["restored"] is False
+    assert "gateway_config_is_example" in gw["reasons"]
+    assert "gateway_config_missing_or_example" in rep["conditions"]["missing"]
+    assert "gateway_not_restored" in rep["conditions"]["missing"]
+    assert rep["recommendation"]["code"] == "insufficient_data_rerun"
+    assert rep["read_only"] is True and rep["auto_switch_change"] is False
+
+
+def test_复跑记录保留历史数字并如实记录no_go():
+    doc = (ROOT / "docs" / "shadow-review-20261226.md").read_text(encoding="utf-8")
+    # 历史快照数字不得被改写
+    for token in ("85.09", "250.91", "4/14", "333", "999", "mock-chat"):
+        assert token in doc
+    # 2026-12-28 T-1349 复跑记录：如实 no-go，未改开关/阈值
+    assert "2026-12-28" in doc and "T-1349" in doc
+    assert "insufficient_data_rerun" in doc
+    assert "no-go" in doc
+    assert "未改任何开关" in doc

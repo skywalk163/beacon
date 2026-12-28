@@ -107,3 +107,60 @@ JSON 关键字段（实跑摘要）：
 - **数据不足**：`misdecompose_rate` 样本 0 条，无法判定误拆率 <5%；数据根网关仍是 mock-chat（18099），真实网关未恢复。
 - **当前动作**：继续观察，等真实网关恢复后复跑真实模型影子校准；先补齐预算影子流水（如仍要按影子期评估）与知识注入误拆率采样；到期且条件全部满足后，再进入放行评审并由用户拍板开关变更。
 - 本工具与文档均未修改任何默认开关、阈值、历史报告数字或生产配置。
+
+---
+
+## 6. 2026-12-28 复跑记录（T-1349，只读）
+
+> 本节只追加 2026-12-28 的复跑事实与逐条判定，不改动第 1–5 节 2026-12-26 的历史快照数字与结论。
+> 未改任何开关/配置/阈值；未伪造影子时长、未把 mock/示例配置计入真实；开关变更仍须用户拍板。
+
+### 6.1 本次复跑环境与命令
+
+- 执行机：`fb98`（Linux 无头执行环境，工作树 `/home/skywalk/.hive/wt/T-1349`，基线 `main`）；
+- 命令：`python scripts/shadow_review.py --json`（只读，不落盘）；
+- 数据根：本机没有 Windows 数据根 `G:\dswork\duan-light-merge\.beacon-data`，也没有 `.beacon-data` 或真实影子日志（`reports/budget_shadow.jsonl`、`reports/knowledge_inject_shadow.jsonl` 均不存在），脚本按仓库根与仓内配置评估。**本机 0h 表示「本机无日志」，不是影子累计归零**。
+
+### 6.2 本次脚本关键输出（fb98，2026-12-28T01:49Z）
+
+| 字段 | 本次实跑值 |
+|---|---|
+| `switches.budget.enforce / mode` | `true / enforce`（`valid=true`，来源 `config/budget.yaml`） |
+| `switches.knowledge_inject.mode` | `off`（环境变量未设置 → 默认 off） |
+| `gateway.source_is_example / mock / restored` | `true / false / false`（仅回退到 `config/beacon.example.yaml`，不是真实部署配置；`reasons=gateway_config_is_example`） |
+| `budget_shadow.exists / entries_total / hours_accumulated / remaining_hours` | `false / 0 / 0.0 / 336.0` |
+| `knowledge_inject.exists / records_total / hours_accumulated / remaining_hours` | `false / 0 / 0.0 / 336.0` |
+| `knowledge_inject.nights_count / nights_with_refs / streak_nights` | `0 / 0 / 0`（`min_nights=14`） |
+| `knowledge_inject.candidate_refs / misdecompose.sample_count / misdecompose.ok` | `0 / 0 / null` |
+| `conditions.missing` | `gateway_config_missing_or_example`、`gateway_not_restored`、`knowledge_shadow_log_missing_or_empty` |
+| `recommendation.code / label` | `insufficient_data_rerun / 数据不足需复跑（mock/日志缺失/网关未恢复）` |
+| `read_only / auto_switch_change` | `true / false` |
+
+脚本修正（本轮，仍只读）：旧版在数据根与仓库都没有 `beacon.yaml` 时会回退到 `config/beacon.example.yaml`，并把示例模型误报为「真实网关已恢复（`restored=true`）」；本轮已修正为 `source_is_example=true` 且 `restored=false`，并在 `missing` 中加入 `gateway_config_missing_or_example`，避免把示例配置当作恢复证据。
+
+### 6.3 最新真实数据快照（Windows 数据根，2026-12-26T05:31Z，T-1333）
+
+本机无法读取 Windows 数据根；下列为最近一份真实快照（原样保留在第 1–3 节），任务卡（2026-12-28 创建）记录本轮复跑仍为该状态：
+
+| 项 | 真实快照值 |
+|---|---|
+| 预算硬顶 `enforce` | `true`（enforce，已非影子；无 `budget_shadow.jsonl` 流水） |
+| 知识注入 `KNOWLEDGE_INJECT_ENABLED` | `off`（默认） |
+| 知识注入影子时长 | `85.09h / 336h`，距到期差 `250.91h`，到期时间 `2027-01-02T02:34:36Z` |
+| 覆盖夜数 / 连续夜 | `4 / 14`（12-19～12-22，4 夜均有候选引用） |
+| 记录 / 候选引用 | `333` 条 / `999` 次 |
+| 误拆率样本 | `0` 条（`sample_count=0`，`ok=null`） |
+| 网关 | `llm_model=mock-chat`、`llm_url=http://127.0.0.1:18099/v1` → `mock=true`、`restored=false` |
+| `recommendation.code` | `insufficient_data_rerun`（数据不足需复跑） |
+
+### 6.4 放行条件逐条判定（2026-12-28，no-go）
+
+| 放行条件 | 当前判定 | 依据 |
+|---|---|---|
+| 真实网关恢复（非 mock） | **未满足** | 真实数据根仍为 `mock-chat:18099`（`mock=true/restored=false`）；本机无数据根，回退示例配置不算恢复 |
+| 真实模型影子累计 ≥336h | **未满足** | 知识注入 `85.09h/336h`，差 `250.91h`；预算硬顶已 `enforce=true` 且无影子流水（0h）；本机无日志（0h） |
+| 连续 ≥14 夜有候选引用 | **未满足** | `4/14`（12-19～12-22） |
+| 误拆率严格 <5% 且有足够样本 | **未满足** | 样本 `0` 条，`ok=null`，无法证明 <5% |
+| 是否可进入放行评审 | **否** | `recommendation=insufficient_data_rerun`，需真实网关恢复并继续累计 |
+
+**结论：继续观察 / 数据不足（no-go）**。知识注入保持 `off`，预算硬顶保持 `enforce=true`；本轮未改任何开关、配置或阈值，未把 mock/示例/内部模拟计入真实时长。下一步：真实网关恢复后在真实数据根复跑影子校准，补齐误拆率样本与连续 14 夜证据，再由用户拍板是否进入放行评审。
